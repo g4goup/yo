@@ -1290,13 +1290,23 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
         if (friend.undo) { media.holdYo(friend); return }
         sendNow(friend, c)
     }
-    suspend fun sendNow(friend: Friend, c: YoClient) {
+    /** Sends a text as a Yo (`With` 1, spec 3.2): what a tap does for a plain Yo, without the undo window that
+     *  keeps an empty Yo. */
+    suspend fun sendText(friend: Friend, text: String) {
+        val c = client ?: return
+        if (text.isBlank()) return
+        if (friend.gone) { showSent(friend, copy(ProductText.NOT_ON_YO)); return }
+        click()
+        sendNow(friend, c, MessageKind.Text(text))
+    }
+
+    suspend fun sendNow(friend: Friend, c: YoClient, kind: MessageKind = MessageKind.Yo) {
         val lock = synchronized(sending) { sending.getOrPut(friend.target) { Mutex() } }
         lock.withLock {
             if (c !== client) return
             try {
                 Lat.mark("send.begin")
-                val events = c.send(sendTarget(friend.target), MessageKind.Yo)
+                val events = c.send(sendTarget(friend.target), kind)
                 val went = System.currentTimeMillis()
                 Lat.mark("send.end")
                 // The hub has it: the bar says so now; what the send brought along and the bookkeeping follow. A

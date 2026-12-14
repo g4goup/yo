@@ -19,7 +19,11 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -153,6 +157,37 @@ internal data class BarContent(
     inControls: (windowY: Float) -> Boolean = { false },
 ) {
     val friend = bar.friend
+    // A long press writes a text: a tap still sends a plain Yo, and the menu stays one press away inside the dialog.
+    var textOpen by remember(friend.key) { mutableStateOf(false) }
+    var draft by remember(friend.key) { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    val longPress: (() -> Unit)? = if (friend.request) null else ({ textOpen = true })
+    if (textOpen) {
+        AlertDialog(
+            onDismissRequest = { draft = ""; textOpen = false },
+            title = { Text(friend.name) },
+            text = {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { if (it.length <= 1000) draft = it },
+                    singleLine = false,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val body = draft.trim()
+                    draft = ""
+                    textOpen = false
+                    if (body.isNotEmpty()) scope.launch { repo.sendText(friend, body) }
+                }) { Text(stringResource(R.string.send_yo_action)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { draft = ""; textOpen = false; onMenu() }) {
+                    Text(stringResource(R.string.contact_actions))
+                }
+            },
+        )
+    }
     val resources = LocalResources.current
     val tapLabel = stringResource(if (friend.request) R.string.accept_and_yo else R.string.send_yo_action)
     val menuLabel = stringResource(R.string.contact_actions)
@@ -194,7 +229,7 @@ internal data class BarContent(
     }.semantics { onClick(label = tapLabel) { currentTap(); true } }
     else Modifier.combinedClickable(
         interactionSource = null, indication = null, role = Role.Button,
-        onClick = onTap, onClickLabel = tapLabel, onLongClick = onMenu.takeUnless { friend.request },
+        onClick = onTap, onClickLabel = tapLabel, onLongClick = longPress,
         onLongClickLabel = menuLabel,
     )
 
