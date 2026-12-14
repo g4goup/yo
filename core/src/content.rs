@@ -352,7 +352,7 @@ mod tests {
         let photo = || With { kind: WITH_PHOTO, data: oyip::encode(&Photo::from(&media(3))).into() };
         let other = |kind| With { kind, data: vec![1, 2, 3].into() };
         // Unknown kinds around a photo: the photo.
-        let decoded = Message::decode(&yo(vec![other(1), photo(), other(99)])).unwrap();
+        let decoded = Message::decode(&yo(vec![other(2), photo(), other(99)])).unwrap();
         assert_eq!(decoded.content, Content::Photo(media(3)));
         // Nothing known: a plain Yo.
         assert_eq!(Message::decode(&yo(vec![other(99)])).unwrap().content, Content::Yo);
