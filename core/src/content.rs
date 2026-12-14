@@ -151,11 +151,7 @@ fn checked_text(text: &str) -> Result<(), Error> {
     let bad = text.is_empty()
         || text.len() > MAX_TEXT
         || text.chars().any(|c| c.is_control() && !c.is_whitespace());
-    if bad {
-        Err(Error::Format)
-    } else {
-        Ok(())
-    }
+    if bad { Err(Error::Format) } else { Ok(()) }
 }
 
 fn read_text(data: &[u8]) -> Result<String, Error> {
@@ -300,22 +296,15 @@ mod tests {
             assert_eq!(Message::decode(&bytes).unwrap(), message);
         }
         // 1000 bytes go, 1001 do not; empty and control characters are refused.
-        let longest = "a".repeat(MAX_TEXT);
-        assert!(Message { sent_at_ms: 1, group: None, content: Content::Text(longest) }.encode().is_ok());
-        let longer = "a".repeat(MAX_TEXT + 1);
-        assert_eq!(Message { sent_at_ms: 1, group: None, content: Content::Text(longer) }.encode(), Err(Error::Format));
-        assert_eq!(
-            Message { sent_at_ms: 1, group: None, content: Content::Text(String::new()) }.encode(),
-            Err(Error::Format)
-        );
-        let bell = format!("a{}b", char::from(7u8));
-        assert_eq!(Message { sent_at_ms: 1, group: None, content: Content::Text(bell) }.encode(), Err(Error::Format));
+        let ok = |c: Content| Message { sent_at_ms: 1, group: None, content: c }.encode();
+        assert!(ok(Content::Text("a".repeat(MAX_TEXT))).is_ok());
+        assert_eq!(ok(Content::Text("a".repeat(MAX_TEXT + 1))), Err(Error::Format));
+        assert_eq!(ok(Content::Text(String::new())), Err(Error::Format));
+        assert_eq!(ok(Content::Text(format!("a{}b", char::from(7u8)))), Err(Error::Format));
         // A text to a group is not sent yet: refused here, not half-sent.
         let tag = GroupTag { key: [9; 32], revision: 3 };
-        assert_eq!(
-            Message { sent_at_ms: 1, group: Some(tag), content: Content::Text("hi".into()) }.encode(),
-            Err(Error::Format)
-        );
+        let grouped = |c: Content| Message { sent_at_ms: 1, group: Some(tag), content: c }.encode();
+        assert_eq!(grouped(Content::Text("hi".into())), Err(Error::Format));
         // On the wire it is `With` 1; an older client shows the Yo alone (unknown kinds are skipped).
         let with = with_list(vec![With { kind: WITH_TEXT, data: b"hi".to_vec().into() }]);
         assert_eq!(read_yo(&with).unwrap().0, Content::Text("hi".into()));
