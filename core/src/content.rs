@@ -15,10 +15,13 @@ use oyip::Error;
 use serde::{Deserialize, Serialize};
 use tls_codec::{TlsDeserializeBytes, TlsSerialize, TlsSize};
 
-/// What a Yo carries (spec 3.2, `With`): kinds, sorted, each once. 1-3 (text, link, location) are reserved; 6 and 7
-/// (the group, the sender's profile key) are OyIP's.
+/// What a Yo carries (spec 3.2, `With`): kinds, sorted, each once. 1 is Yo's text, 2-3 (link, location) stay
+/// reserved; 6 and 7 (the group, the sender's profile key) are OyIP's.
+pub const WITH_TEXT: u16 = 1;
 pub const WITH_PHOTO: u16 = 4;
 pub const WITH_VIDEO: u16 = 5;
+/// The most a text may carry, in bytes of UTF-8 (spec 3.2): about 333 CJK characters.
+pub const MAX_TEXT: usize = 1000;
 
 /// A Yo: with nothing, a photo or a video, to a contact or a group.
 pub const TYPE_YO: u16 = 1;
@@ -32,6 +35,8 @@ pub enum Content {
     /// A Yo with nothing: the plain message.
     #[default]
     Yo,
+    /// A Yo with text (`With` 1, spec 3.2).
+    Text(String),
     /// A Yo with a photo (JPEG or HEIC).
     Photo(Media),
     /// A Yo with a short video (MP4 or QuickTime), `duration_ms` long.
@@ -127,6 +132,8 @@ fn read_yo(body: &[u8]) -> Result<(Content, Option<GroupTag>), Error> {
     for item in &with {
         let data = item.data.as_slice();
         match item.kind {
+            // A text sorts first (kind 1), so like a photo it wins over what comes after it.
+            WITH_TEXT => content = content.or(Some(Content::Text(read_text(data)?))),
             WITH_PHOTO => content = content.or(Some(Content::Photo(oyip::decode::<Photo>(data)?.into()))),
             // A video after a photo is not read (spec 3.2): the photo wins.
             WITH_VIDEO if content.is_none() => {
@@ -137,6 +144,24 @@ fn read_yo(body: &[u8]) -> Result<(Content, Option<GroupTag>), Error> {
         }
     }
     Ok((content.unwrap_or(Content::Yo), control::group_in(&with)?))
+}
+
+/// A text as `With` 1 carries it: UTF-8, 1..=MAX_TEXT bytes, no control characters but whitespace.
+fn checked_text(text: &str) -> Result<(), Error> {
+    let bad = text.is_empty()
+        || text.len() > MAX_TEXT
+        || text.chars().any(|c| c.is_control() && !c.is_whitespace());
+    if bad {
+        Err(Error::Format)
+    } else {
+        Ok(())
+    }
+}
+
+fn read_text(data: &[u8]) -> Result<String, Error> {
+    let text = std::str::from_utf8(data).map_err(|_| Error::Format)?;
+    checked_text(text)?;
+    Ok(text.to_owned())
 }
 
 /// The message of before, now Oy's (`oy_client::Message`) with Yo's content.
@@ -160,7 +185,7 @@ impl AppContent for Content {
 
     /// A Yo, with a photo or video or not: what a person sent.
     fn shown(&self) -> bool {
-        matches!(self, Content::Yo | Content::Photo(_) | Content::Video { .. })
+        matches!(self, Content::Yo | Content::Text(_) | Content::Photo(_) | Content::Video { .. })
     }
 
     fn media(&self) -> Option<&Media> {
@@ -208,6 +233,11 @@ impl AppContent for Content {
             Content::Video { media, duration_ms } => {
                 let video = (WITH_VIDEO, oyip::encode(&Video { photo: media.into(), duration_ms: *duration_ms }));
                 (TYPE_YO, control::attach([Some(video), group, key].into_iter().flatten().collect()))
+            }
+            Content::Text(text) => {
+                checked_text(text)?;
+                let text = (WITH_TEXT, text.as_bytes().to_vec());
+                (TYPE_YO, control::attach([Some(text), group, key].into_iter().flatten().collect()))
             }
             Content::Connect { kind, code } => (TYPE_CONNECT, [&[*kind][..], code].concat()),
             Content::Unknown(_) => return Err(Error::Unsupported),
@@ -260,6 +290,35 @@ mod tests {
 
     fn with_list(with: Vec<With>) -> Vec<u8> {
         control::attach(with.into_iter().map(|w| (w.kind, w.data.as_slice().to_vec())).collect())
+    }
+
+    #[test]
+    fn a_yo_carries_a_text() {
+        for text in ["hi", "秋天的落叶", "a🙂b"] {
+            let message = Message { sent_at_ms: 7, group: None, content: Content::Text(text.into()) };
+            let bytes = message.encode().unwrap();
+            assert_eq!(Message::decode(&bytes).unwrap(), message);
+        }
+        // 1000 bytes go, 1001 do not; empty and control characters are refused.
+        let longest = "a".repeat(MAX_TEXT);
+        assert!(Message { sent_at_ms: 1, group: None, content: Content::Text(longest) }.encode().is_ok());
+        let longer = "a".repeat(MAX_TEXT + 1);
+        assert_eq!(Message { sent_at_ms: 1, group: None, content: Content::Text(longer) }.encode(), Err(Error::Format));
+        assert_eq!(
+            Message { sent_at_ms: 1, group: None, content: Content::Text(String::new()) }.encode(),
+            Err(Error::Format)
+        );
+        let bell = format!("a{}b", char::from(7u8));
+        assert_eq!(Message { sent_at_ms: 1, group: None, content: Content::Text(bell) }.encode(), Err(Error::Format));
+        // A text to a group is not sent yet: refused here, not half-sent.
+        let tag = GroupTag { key: [9; 32], revision: 3 };
+        assert_eq!(
+            Message { sent_at_ms: 1, group: Some(tag), content: Content::Text("hi".into()) }.encode(),
+            Err(Error::Format)
+        );
+        // On the wire it is `With` 1; an older client shows the Yo alone (unknown kinds are skipped).
+        let with = with_list(vec![With { kind: WITH_TEXT, data: b"hi".to_vec().into() }]);
+        assert_eq!(read_yo(&with).unwrap().0, Content::Text("hi".into()));
     }
 
     #[test]

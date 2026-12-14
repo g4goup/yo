@@ -575,6 +575,10 @@ pub fn send_target(to: String) -> SendTarget {
 #[derive(uniffi::Enum, PartialEq)]
 pub enum MessageKind {
     Yo,
+    /// A Yo with text (`With` 1, spec 3.2).
+    Text {
+        text: String,
+    },
     /// A Yo with a photo (JPEG or HEIC).
     Photo {
         media: YoMedia,
@@ -593,6 +597,7 @@ impl From<Content> for MessageKind {
     fn from(content: Content) -> Self {
         match content {
             Content::Yo | Content::Profile { .. } => MessageKind::Yo,
+            Content::Text(text) => MessageKind::Text { text },
             Content::Photo(media) => MessageKind::Photo { media: media.into() },
             Content::Video { media, duration_ms } => MessageKind::Video { media: media.into(), duration_ms },
             Content::Unknown(kind) => MessageKind::Unsupported { kind },
@@ -614,6 +619,7 @@ impl TryFrom<MessageKind> for Content {
     fn try_from(kind: MessageKind) -> Result<Self, YoError> {
         Ok(match kind {
             MessageKind::Yo => Content::Yo,
+            MessageKind::Text { text } => Content::Text(text),
             MessageKind::Photo { media } => Content::Photo(media.try_into()?),
             MessageKind::Video { media, duration_ms } => Content::Video { media: media.try_into()?, duration_ms },
             MessageKind::Unsupported { .. } => return Err(protocol("content kind")),

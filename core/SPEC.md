@@ -156,6 +156,7 @@ Media { opaque id[16], key[32], sha256[32]; uint32 size; uint16 width, height; }
 | Type / kind | Body | Shown | Rule |
 |---|---|---|---|
 | 1 Yo | empty or `With with<V>` | yes | sorted, unique by kind |
+| ↳ `With` 1 text | `opaque text<1..1000>` | | UTF-8, no control characters but whitespace |
 | ↳ `With` 4 photo | `Media` | | ≤ 2048 px; wins over a later video |
 | ↳ `With` 5 video | `Media media; uint32 duration_ms` | | ≤ 10 s, ≤ 9 MB, below `MAX_BLOB_LEN` |
 | ↳ `With` 6 group | `GroupTag` | | OyIP §3.4 |
@@ -171,7 +172,7 @@ Media { opaque id[16], key[32], sha256[32]; uint32 size; uint16 width, height; }
 - A plain Yo is 13 bytes (53 with the profile key).
 - Connect kinds: 0 connect by link code · 1 end by fresh code · 2 connected · 3 refused · 4 ended · 5 decline without
   reply.
-- Reserved: types 3–5, 7 and 9 (app types OyIP leaves to Yo, never sent); `With` 1–3.
+- Reserved: types 3–5, 7 and 9 (app types OyIP leaves to Yo, never sent); `With` 2–3 (text is `With` 1).
 - New Yo data is a new `With` kind. Receivers MUST drop an unknown type as OyIP §4.1 says: acknowledged, not shown,
   answered with nothing (no receipt, no error), counted among the dropped messages (`Unsupported`).
 
