@@ -148,10 +148,12 @@ fn read_yo(body: &[u8]) -> Result<(Content, Option<GroupTag>), Error> {
 
 /// A text as `With` 1 carries it: UTF-8, 1..=MAX_TEXT bytes, no control characters but whitespace.
 fn checked_text(text: &str) -> Result<(), Error> {
-    let bad = text.is_empty()
-        || text.len() > MAX_TEXT
-        || text.chars().any(|c| c.is_control() && !c.is_whitespace());
-    if bad { Err(Error::Format) } else { Ok(()) }
+    let bad = text.is_empty() || text.len() > MAX_TEXT || text.chars().any(|c| c.is_control() && !c.is_whitespace());
+    if bad {
+        Err(Error::Format)
+    } else {
+        Ok(())
+    }
 }
 
 fn read_text(data: &[u8]) -> Result<String, Error> {
