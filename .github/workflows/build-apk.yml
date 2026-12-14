@@ -1,0 +1,105 @@
+name: Build APK
+
+# 只做一件事：push 改动的 apps/android 或 core，编出一枚可安装的 debug APK 并挂成 artifact。
+# 与官方 android.yml 的区别：不跑 floss、不跑 release、不跑单测与 lint，90 分钟那套缩到只出包。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths:
+      - 'apps/android/**'
+      - 'core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      # 应用要求 YO_BUILD 是 12 位 YYYYMMDDHHMM（UTC 分钟），格式错 Gradle 会直接抛错。
+      - name: Build stamp
+        id: stamp
+        run: echo "v=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
+
+      # JDK 25 + SDK 37.2 + NDK 30 约 3–4 GB，每次重下要五分钟以上，单独缓存。
+      - name: Restore Android toolchain
+        id: sdk
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/Android
+          key: android-toolchain-${{ hashFiles('apps/android/dev/bootstrap.sh') }}
+
+      - name: Install pinned Android toolchain
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          unset JAVA_HOME ANDROID_HOME ANDROID_SDK_ROOT
+          export PATH="$HOME/.cargo/bin:$PATH"
+          nice -n 10 apps/android/dev/bootstrap.sh
+
+      - name: Host dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang cmake ninja-build
+
+      # 缓存命中时 bootstrap 被跳过，这里补齐它另外装的两样（都不在 ~/Android 里）。
+      - name: Rust targets and cargo-ndk
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-linux-android x86_64-linux-android
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Restore Gradle and cargo caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/android
+          key: build-caches-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'apps/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: build-caches-
+
+      - name: Assemble play debug
+        env:
+          YO_BUILD: ${{ steps.stamp.outputs.v }}
+        run: |
+          export JAVA_HOME="$HOME/Android/jdk"
+          export ANDROID_HOME="$HOME/Android/sdk" ANDROID_SDK_ROOT="$HOME/Android/sdk"
+          . apps/android/dev/env.sh
+          cd apps/android
+          ./gradlew --max-workers=4 assemblePlayDebug
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          find apps/android/app/build/outputs/apk -name '*.apk' -exec cp {} out/ \;
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "ref:    $GITHUB_REF"
+            echo "build:  ${{ steps.stamp.outputs.v }}"
+            echo "run:    ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > out/BUILD.txt
+          ls -lh out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yo-apk-${{ github.run_number }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
