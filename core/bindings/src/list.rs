@@ -150,8 +150,16 @@ impl YoList {
     pub fn friends(&self, now: u64, rows: Vec<Friend>) -> Snapshot {
         self.apply(now, Input::Friends(rows))
     }
-    pub fn received(&self, now: u64, id: String, kind: Kind, token: String, sender: Option<String>) -> Snapshot {
-        self.apply(now, Input::Received { id, kind, token, sender })
+    pub fn received(
+        &self,
+        now: u64,
+        id: String,
+        kind: Kind,
+        token: String,
+        sender: Option<String>,
+        text: Option<String>,
+    ) -> Snapshot {
+        self.apply(now, Input::Received { id, kind, token, sender, text })
     }
     pub fn sender_named(&self, now: u64, user: String, name: String) -> Snapshot {
         self.apply(now, Input::SenderNamed { user, name })

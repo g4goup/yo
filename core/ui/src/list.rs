@@ -58,6 +58,8 @@ pub enum Input {
         kind: Kind,
         token: String,
         sender: Option<String>,
+        /// The text the Yo carried (`With` 1), if any.
+        text: Option<String>,
     },
     SenderNamed {
         user: String,
@@ -216,6 +218,9 @@ struct State {
     kept: Option<Kept>,
     /// Yos since the bar last showed its name or the user's own send (a friend's count).
     heard: u32,
+    /// The text of the last Yo received, when it carried one (`With` 1): the bar shows it instead of "Yo" until a
+    /// send or a notice takes over.
+    arrival_text: Option<String>,
     /// When a Yo last came and when the bar last told of a send or notice (`List::sequence`): the newer wins.
     arrival_at: u64,
     told_at: u64,
@@ -326,11 +331,12 @@ impl List {
                     }
                 }
             }
-            Input::Received { id, kind, token, sender } => {
+            Input::Received { id, kind, token, sender, text } => {
                 if self.friends.contains_key(&id) {
                     self.sequence = self.sequence.saturating_add(1);
                     let state = self.states.entry(id.clone()).or_default();
                     state.arrival_at = self.sequence;
+                    state.arrival_text = text;
                     let total = state
                         .run
                         .as_ref()
@@ -713,6 +719,11 @@ impl List {
                     title = "● Recording".into();
                     count = 1;
                 }
+                if arrival_newer {
+                    if let Some(text) = &s.arrival_text {
+                        title = text.chars().take(80).collect();
+                    }
+                }
                 if f.request {
                     title = crate::request_row(&f.name, f.group, Language::English);
                     count = 0;
@@ -844,7 +855,7 @@ mod tests {
         list
     }
     fn receive(id: &str) -> Input {
-        Input::Received { id: id.into(), kind: Kind::Yo, token: id.into(), sender: None }
+        Input::Received { id: id.into(), kind: Kind::Yo, token: id.into(), sender: None, text: None }
     }
     fn row(list: &List, id: &str) -> Row {
         list.snapshot().rows.into_iter().find(|r| r.id == id).unwrap()
@@ -1267,7 +1278,7 @@ mod tests {
         let mut f = friends(&["d"]).remove(0);
         f.group = true;
         l.apply(0, Input::RequestArrived(f));
-        l.apply(0, Input::Received { id: "d".into(), kind: Kind::Video, token: "v".into(), sender: None });
+        l.apply(0, Input::Received { id: "d".into(), kind: Kind::Video, token: "v".into(), sender: None, text: None });
         l.apply(0, Input::RowsVisible(vec!["d".into()]));
         l.apply(50_000, Input::Tick);
         let r = row(&l, "d");
@@ -1441,7 +1452,13 @@ mod tests {
         for user in ["one", "two", "one"] {
             l.apply(
                 0,
-                Input::Received { id: "b".into(), kind: Kind::Yo, token: user.into(), sender: Some(user.into()) },
+                Input::Received {
+                    id: "b".into(),
+                    kind: Kind::Yo,
+                    token: user.into(),
+                    sender: Some(user.into()),
+                    text: None,
+                },
             );
         }
         l.apply(300, Input::Tick);
@@ -1475,7 +1492,13 @@ mod tests {
     fn group_yo(at: u64, l: &mut List, user: &str) {
         l.apply(
             at,
-            Input::Received { id: "g".into(), kind: Kind::Yo, token: format!("{user}{at}"), sender: Some(user.into()) },
+            Input::Received {
+                id: "g".into(),
+                kind: Kind::Yo,
+                token: format!("{user}{at}"),
+                sender: Some(user.into()),
+                text: None,
+            },
         );
     }
     fn names(line: &Line) -> Vec<(String, u32)> {
@@ -1556,7 +1579,16 @@ mod tests {
     #[test]
     fn waiting_photos_keep_the_senders_until_seen() {
         let mut l = group_model();
-        l.apply(0, Input::Received { id: "g".into(), kind: Kind::Photo, token: "p".into(), sender: Some("u1".into()) });
+        l.apply(
+            0,
+            Input::Received {
+                id: "g".into(),
+                kind: Kind::Photo,
+                token: "p".into(),
+                sender: Some("u1".into()),
+                text: None,
+            },
+        );
         group_yo(0, &mut l, "u2");
         l.apply(300, Input::Tick);
         l.apply(60_000, Input::Tick);
@@ -1565,8 +1597,8 @@ mod tests {
         assert_eq!(row(&l, "g").line, Line::Title);
         assert!(row(&l, "g").senders.is_empty());
         let mut l = model();
-        l.apply(0, Input::Received { id: "a".into(), kind: Kind::Photo, token: "p".into(), sender: None });
-        l.apply(0, Input::Received { id: "a".into(), kind: Kind::Photo, token: "q".into(), sender: None });
+        l.apply(0, Input::Received { id: "a".into(), kind: Kind::Photo, token: "p".into(), sender: None, text: None });
+        l.apply(0, Input::Received { id: "a".into(), kind: Kind::Photo, token: "q".into(), sender: None, text: None });
         l.apply(60_000, Input::Tick);
         assert_eq!(row(&l, "a").line, Line::Arrival { count: 2, name: "A".into() }, "photos waiting count as Yos");
     }
@@ -1585,12 +1617,12 @@ mod tests {
     #[test]
     fn a_group_yo_without_a_known_sender_never_names_the_group() {
         let mut l = group_model();
-        l.apply(0, Input::Received { id: "g".into(), kind: Kind::Yo, token: "x".into(), sender: None });
+        l.apply(0, Input::Received { id: "g".into(), kind: Kind::Yo, token: "x".into(), sender: None, text: None });
         assert_eq!(row(&l, "g").line, Line::Arrival { count: 1, name: "Someone".into() });
         group_yo(100, &mut l, "u1");
         l.apply(200, Input::SendStarted { id: "g".into(), kind: Kind::Yo, undo_ms: UNDO_MS });
-        l.apply(300, Input::Received { id: "g".into(), kind: Kind::Yo, token: "y".into(), sender: None });
-        l.apply(300, Input::Received { id: "g".into(), kind: Kind::Yo, token: "z".into(), sender: None });
+        l.apply(300, Input::Received { id: "g".into(), kind: Kind::Yo, token: "y".into(), sender: None, text: None });
+        l.apply(300, Input::Received { id: "g".into(), kind: Kind::Yo, token: "z".into(), sender: None, text: None });
         assert_eq!(row(&l, "g").line, Line::Arrival { count: 2, name: "MIA".into() });
     }
 

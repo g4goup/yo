@@ -263,7 +263,7 @@ fn simulate_list(seed: u64, steps: usize) {
             7 => Input::Recording(Some(id.clone())),
             8 => Input::Recording(None),
             9 => Input::SendFinished { id: id.clone(), kind: Kind::Photo },
-            _ => Input::Received { id, kind: Kind::Yo, token: step.to_string(), sender: None },
+            _ => Input::Received { id, kind: Kind::Yo, token: step.to_string(), sender: None, text: None },
         };
         let left = a.apply(now, input.clone());
         let right = b.apply(now, input);

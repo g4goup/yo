@@ -1423,7 +1423,7 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
             is MessageKind.Photo -> ListKind.PHOTO
             is MessageKind.Video -> ListKind.VIDEO
             else -> ListKind.YO
-        }, token, if(friend.group != null) user else null) }
+        }, token, if(friend.group != null) user else null, (kind as? MessageKind.Text)?.text) }
         recordStat(friend, false, at)
         if (inFront) { chime(); arrivals.tryEmit(Unit) }
     }
