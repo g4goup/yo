@@ -972,6 +972,7 @@ impl App {
             kind,
             token: self.token.to_string(),
             sender: sender.map(str::to_owned),
+            text: None,
         });
     }
 
@@ -2928,7 +2929,10 @@ mod tests {
         let snapshot = list.apply(0, Input::Friends(vec![friend]));
         assert!(matches!(row_text(&snapshot.rows[0], 40, None), BarText::Center(t) if t == "/PING"));
         for token in ["one", "two"] {
-            list.apply(1, Input::Received { id: "p".into(), kind: Kind::Yo, token: token.into(), sender: None });
+            list.apply(
+                1,
+                Input::Received { id: "p".into(), kind: Kind::Yo, token: token.into(), sender: None, text: None },
+            );
         }
         assert!(matches!(row_text(&list.snapshot().rows[0], 40, None),
             BarText::Split(lead, name) if lead == "2× Yo from" && name == "/PING"));
