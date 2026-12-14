@@ -218,4 +218,5 @@
     <string name="md_try_again">Try Again</string>
     <string name="md_wrong_scanner_signed_out">That’s a code to link a device. Scan it with Yo on a device that is already signed in.</string>
     <string name="md_device_added">New Device Linked</string>
+    <string name="ui_view_text">View text</string>
 </resources>

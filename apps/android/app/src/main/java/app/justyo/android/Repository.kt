@@ -1291,19 +1291,21 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
         sendNow(friend, c)
     }
     /** Sends a text as a Yo (`With` 1, spec 3.2): what a tap does for a plain Yo, without the undo window that
-     *  keeps an empty Yo. */
-    suspend fun sendText(friend: Friend, text: String) {
-        val c = client ?: return
-        if (text.isBlank()) return
-        if (friend.gone) { showSent(friend, copy(ProductText.NOT_ON_YO)); return }
+     *  keeps an empty Yo. False when it did not go: the caller keeps the words to try again. */
+    suspend fun sendText(friend: Friend, text: String): Boolean {
+        val c = client ?: return false
+        if (text.isBlank()) return false
+        if (friend.gone) { showSent(friend, copy(ProductText.NOT_ON_YO)); return false }
         click()
-        sendNow(friend, c, MessageKind.Text(text))
+        return sendNow(friend, c, MessageKind.Text(text), retry = false)
     }
 
-    suspend fun sendNow(friend: Friend, c: YoClient, kind: MessageKind = MessageKind.Yo) {
+    /** True when it went. `retry`: a failed Yo waits on the bar for a tap; a text does not, that tap sends a
+     *  plain Yo and the words would go with it. */
+    suspend fun sendNow(friend: Friend, c: YoClient, kind: MessageKind = MessageKind.Yo, retry: Boolean = true): Boolean {
         val lock = synchronized(sending) { sending.getOrPut(friend.target) { Mutex() } }
-        lock.withLock {
-            if (c !== client) return
+        return lock.withLock {
+            if (c !== client) return@withLock false
             try {
                 Lat.mark("send.begin")
                 val events = c.send(sendTarget(friend.target), kind)
@@ -1327,6 +1329,7 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
                     vault.write("first-yo", byteArrayOf(1)); mutable.update { it.copy(firstYo = true) }
                 }
                 deliverLater(c)
+                true
             } catch (e: Exception) {
                 val reason = when (e) {
                     is YoException.NotOnYo -> ProductText.NOT_ON_YO
@@ -1338,12 +1341,13 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
                 }
                 showSent(friend, copy(reason ?: ProductText.NOT_SENT))
                 if (e is YoException.Replaced) throw e
-                if (e is YoException.GroupEmpty) { mutable.update { it.copy(emptyGroup = friend) }; return@withLock }
+                if (e is YoException.GroupEmpty) { mutable.update { it.copy(emptyGroup = friend) }; return@withLock false }
                 // A reason of its own is the bar's clear end; any other Yo is kept for the bar's tap ("Not Sent · Tap
                 // to Retry"), never dropped. The banner says why.
-                if (reason == null) keepUnsent(friend.target, 1)
+                if (reason == null && retry) keepUnsent(friend.target, 1)
                 Problems.report(Problems.problemOf(e).let { if (it == ProductProblem.FAILED) ProductProblem.NOT_SENT else it }, ::retryNow)
                 deliverLater(c)
+                false
             }
         }
     }

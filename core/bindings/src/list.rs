@@ -43,6 +43,7 @@ pub struct Row {
     pub media_sign: String,
     pub mark_count: u32,
     pub line: Line,
+    pub arrival_text: String,
 }
 
 #[uniffi::remote(Enum)]

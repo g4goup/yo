@@ -116,8 +116,11 @@ internal class YoNotifications(private val context: Context) {
             val senderName = name ?: copy(ProductText.SOMEONE)
             val person = Person.Builder().setKey(sender).setName(senderName)
                 .setIcon(Avatars.icon(context, name.orEmpty(), senderColor)).build()
+            // A text is the line the conversation shows, and the card's own line: nobody opens a Yo to read it.
+            val said = (kind as? MessageKind.Text)?.text
             val sign = when (listKind) { ListKind.PHOTO -> " 📷"; ListKind.VIDEO -> " 🎥"; else -> "" }
-            notification.setStyle(style.addMessage(copy(ProductText.YO) + sign, System.currentTimeMillis(), person))
+            notification.setStyle(style.addMessage(said ?: (copy(ProductText.YO) + sign), System.currentTimeMillis(), person))
+            if (said != null) notification.setContentText(said.take(160))
             if (friend.shortcutEligible) {
                 pushConversation(context, friend, rank)
                 notification.setShortcutId(friend.key).setLocusId(LocusIdCompat(friend.key))

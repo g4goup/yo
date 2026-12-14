@@ -146,6 +146,8 @@ pub struct Row {
     pub mark_count: u32,
     /// What the bar's one line tells: the newest of a send and a Yo.
     pub line: Line,
+    /// The newest Yo's text (`With` 1), whole while the line tells it: `title` carries its first 80 characters.
+    pub arrival_text: String,
 }
 /// A bar is always one line high and tells the newest: what was sent (or the name) in `title`, or the Yos that
 /// came after it. When the Yos are over, it is the name again (never the older send).
@@ -789,6 +791,11 @@ impl List {
                 };
                 Some(Row {
                     line,
+                    arrival_text: if arrival_newer {
+                        s.arrival_text.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
                     clock_running,
                     id: id.clone(),
                     title,
