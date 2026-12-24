@@ -2172,7 +2172,8 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
             if (name == null) crashes.countNotificationFallback(if (group == null) "unknownSender" else "unknownGroupSender")
         }
         if (!inFront) news += YoNews(friend.target, id, listKind(kind), friend, name, user, sender?.color,
-            client?.userId(), friends.asSequence().filter { it.shortcutEligible }.indexOf(friend))
+            client?.userId(), friends.asSequence().filter { it.shortcutEligible }.indexOf(friend),
+            (kind as? MessageKind.Text)?.text)
     }
     fun click() {
         val audio = context.getSystemService(android.media.AudioManager::class.java)

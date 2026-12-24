@@ -199,9 +199,12 @@ internal class YoNotifications(private val context: Context, private val scope: 
             val person = people.getOrPut(yo.sender) { Person.Builder().setKey(yo.sender).setName(yo.name ?: copy(ProductText.SOMEONE))
                 .setIcon(Avatars.icon(context, yo.name.orEmpty(), yo.color)).build() }
             val sign = when (yo.kind) { ListKind.PHOTO -> " 📷"; ListKind.VIDEO -> " 🎥"; else -> "" }
-            style.addMessage(copy(ProductText.YO) + sign, yo.at, person)
+            // A text is the message itself; a plain Yo has no words of its own.
+            style.addMessage(yo.text ?: (copy(ProductText.YO) + sign), yo.at, person)
         }
         builder.setStyle(style)
+        // Collapsed, the card says what it says: a text, not a Yo nobody can read without opening it.
+        last.text?.let { builder.setContentText(it.take(160)) }
         if (friend.shortcutEligible) {
             pushConversation(context, friend, last.rank)
             builder.setShortcutId(friend.key).setLocusId(LocusIdCompat(friend.key))

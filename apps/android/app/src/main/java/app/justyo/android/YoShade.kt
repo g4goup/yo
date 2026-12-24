@@ -8,7 +8,8 @@ import uniffi.yo.ListKind
 
 /** A Yo to be notified; `id` ends in when it was sent: "thread/user/sent at". */
 internal class YoNews(val thread: String, val id: String, val kind: ListKind, val friend: Friend? = null, val name: String? = null,
-                      val sender: String? = null, val color: Int? = null, val account: String? = null, val rank: Int = 0) {
+                      val sender: String? = null, val color: Int? = null, val account: String? = null, val rank: Int = 0,
+                      val text: String? = null) {
     val at = System.currentTimeMillis()
 }
 
