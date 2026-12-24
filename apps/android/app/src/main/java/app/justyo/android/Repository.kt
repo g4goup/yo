@@ -383,7 +383,7 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
         present { time -> all(time, yos.flatMap { yo ->
             val friend = friends.getValue(yo.target)
             listOfNotNull(yo.name?.takeIf { yo.user !in users }?.let { ListChange.SenderNamed(yo.user, it) },
-                ListChange.Received(friend.key, yo.kind, yo.id, yo.user.takeIf { friend.group != null }))
+                ListChange.Received(friend.key, yo.kind, yo.id, yo.user.takeIf { friend.group != null }, (yo.kind as? MessageKind.Text)?.text))
         }) }
     }
     private fun listFriends() {
@@ -1869,7 +1869,7 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
     }
     private fun arrival(friend: Friend, user: String?, kind: MessageKind, token: String, at: Long, bars: MutableList<ListChange>) {
         Lat.mark("arrival ${token.substringAfterLast('/')}"); Lat.frame("arrival")
-        bars += ListChange.Received(friend.key, listKind(kind), token, if(friend.group != null) user else null)
+        bars += ListChange.Received(friend.key, listKind(kind), token, if(friend.group != null) user else null, (kind as? MessageKind.Text)?.text)
         recordStat(friend, false, at)
         if (inFront) { chime(); arrivals.tryEmit(Unit) }
     }

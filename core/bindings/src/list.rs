@@ -137,7 +137,7 @@ pub struct Snapshot {
 /// A change of `YoList::all`, as the method of its name.
 #[derive(uniffi::Enum)]
 pub enum ListChange {
-    Received { id: String, kind: Kind, token: String, sender: Option<String> },
+    Received { id: String, kind: Kind, token: String, sender: Option<String>, text: Option<String> },
     SenderNamed { user: String, name: String },
     MediaChanged { id: String, kinds: Vec<Kind> },
     MediaSender { id: String, user: String },
@@ -145,7 +145,7 @@ pub enum ListChange {
 impl From<ListChange> for Input {
     fn from(change: ListChange) -> Self {
         match change {
-            ListChange::Received { id, kind, token, sender } => Input::Received { id, kind, token, sender, text: None },
+            ListChange::Received { id, kind, token, sender, text } => Input::Received { id, kind, token, sender, text },
             ListChange::SenderNamed { user, name } => Input::SenderNamed { user, name },
             ListChange::MediaChanged { id, kinds } => Input::MediaChanged { id, kinds },
             ListChange::MediaSender { id, user } => Input::MediaSender { id, user },
