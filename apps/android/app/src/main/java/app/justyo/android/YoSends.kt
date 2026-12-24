@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.yo.MessageKind
 import uniffi.yo.ProductProblem
 import uniffi.yo.ProductText
 import uniffi.yo.YoException
@@ -19,7 +20,7 @@ import uniffi.yo.yoGoesLater
 internal interface YoWays<C : Any> {
     /** Under its number; what the core handed over with it. Null: the core has or had it, nothing goes. Throws [NotNow] while
      *  no number can be taken: never without one. */
-    suspend fun send(client: C, target: String, number: String): List<uniffi.yo.YoEvent>?
+    suspend fun send(client: C, target: String, number: String, kind: MessageKind): List<uniffi.yo.YoEvent>?
     /** The core has or had that one. Only reads. */
     fun has(client: C, number: String): Boolean
     /** This build is too old for the hub: nothing goes. */
@@ -70,11 +71,14 @@ internal class YoSends<C : Any>(
 
     /** What its bar said of it ("Sent Yo", "Waiting to Send", why it did not go), for the widget; null: nothing.
      *  [tap]: the widget's, its number too. [kept]: no new one, the next of those kept for [target]. */
-    suspend fun send(friend: Friend, began: Session<C>, tap: String? = null, kept: Kept? = null, target: String = friend.target): String? {
+    suspend fun send(
+        friend: Friend, began: Session<C>, tap: String? = null, kept: Kept? = null, target: String = friend.target,
+        kind: MessageKind = MessageKind.Yo, retry: Boolean = true, result: (Boolean) -> Unit = {},
+    ): String? {
         if (kept != null) return turn(friend).withLock {
             val c = clientOf(began) ?: return null
             settle(c)
-            send(c, friend, target, unsent.begin(target, kept == Kept.TAPPED) ?: return null, began, null, kept) {}
+            send(c, friend, target, unsent.begin(target, kept == Kept.TAPPED) ?: return null, began, null, kept, kind, retry, result) {}
         }
         val number = tap ?: UUID.randomUUID().toString()
         // Slow (no answer, a dead connection, one before it): Yo may end before it does.
@@ -95,7 +99,7 @@ internal class YoSends<C : Any>(
                 settle(c)
                 // Held as it waited here, it went with the others.
                 if (synchronized(under) { held } && !unsent.has(target, number)) return null
-                send(c, friend, target, number, began, tap, null, ::ended)
+                send(c, friend, target, number, began, tap, null, kind, retry, result, ::ended)
             }
         } finally {
             ended()
@@ -104,28 +108,33 @@ internal class YoSends<C : Any>(
         }
     }
     /** In the friend's turn. */
-    private suspend fun send(c: C, friend: Friend, target: String, number: String, began: Session<C>, tap: String?, kept: Kept?, ended: () -> Unit): String? {
+    private suspend fun send(c: C, friend: Friend, target: String, number: String, began: Session<C>, tap: String?, kept: Kept?,
+                             kind: MessageKind, retry: Boolean, result: (Boolean) -> Unit, ended: () -> Unit): String? {
         var said: String? = null
+        var went = false
         sendOnce(send = {
             Lat.mark("send.begin")
             written()
-            ways.send(c, target, number)
+            ways.send(c, target, number, kind)
         }, failed = { e ->
             // Opening takes its time, and Yo may end in it: until then the hold keeps it.
             if (e is YoException.Closed && sessions.isNow(began)) ways.reopen()
             ended()
-            said = failed(e, friend, target, number, began, tap, kept)
+            said = failed(e, friend, target, number, began, tap, kept, retry)
         }, went = { events ->
+            went = true
             // First of all, and nothing before it can be stopped: it is not kept any more.
             ended()
             if (sessions.isNow(began)) { unsent.done(target, number); ways.asks(target); phoneOver() }
             // Gone, or in the outbox, by a try before.
             if (events != null && sessions.isNow(began)) ways.went(friend, events, began, c) { said = it }
         }, after = { e -> if (e is YoException.Replaced) replaced(began) else ways.after(e, began) }, anew = tap != null)
+        result(went)
         return said
     }
 
-    private suspend fun failed(e: Exception, friend: Friend, target: String, number: String, began: Session<C>, tap: String?, kept: Kept?): String? {
+    private suspend fun failed(e: Exception, friend: Friend, target: String, number: String, began: Session<C>, tap: String?, kept: Kept?,
+                              retry: Boolean): String? {
         if (!sessions.isNow(began)) return null
         if (e is YoException.Replaced) { replaced(began); return null }
         val wait = waitOf(e)
@@ -145,6 +154,8 @@ internal class YoSends<C : Any>(
         // Signed out as it was: nothing is kept for the next account, nor told.
         val waits = sessions.during(began.id) { when {
             reason != null -> { unsent.done(target, number); false }
+            // A text goes once: kept for a tap, it would go again as a plain Yo, and the words with it.
+            !retry -> { unsent.done(target, number); false }
             kept != null -> unsent.stays(target, passing, kept == Kept.TAPPED, phone != null)
             else -> unsent.add(target, number, tap, passing, phone != null)
         } } ?: return null

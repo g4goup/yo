@@ -262,8 +262,8 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
     private val undelivered = UndeliveredYos(sessions, vault)
     /** Every Yo from the tap to its end (`YoSends`): the core, the bar and the banner for it. */
     private val sends: YoSends<YoClient> = YoSends(sessions, unsentYos, scope, object : YoWays<YoClient> {
-        override suspend fun send(client: YoClient, target: String, number: String) =
-            (runCatching { undelivered.of(client) }.getOrNull() ?: throw NotNow()).sendNumbered(sendTarget(target), MessageKind.Yo, number, client)
+        override suspend fun send(client: YoClient, target: String, number: String, kind: MessageKind) =
+            (runCatching { undelivered.of(client) }.getOrNull() ?: throw NotNow()).sendNumbered(sendTarget(target), kind, number, client)
         override fun has(client: YoClient, number: String) = runCatching { undelivered.of(client) }.getOrNull()?.hasTap(number, client) == true
         override val stopped get() = state.value.update
         override fun closed(client: YoClient) = client.isClosed()
@@ -1726,6 +1726,17 @@ class Repository(private val context: Context, ownerScope: CoroutineScope) {
         scope.launch(Dispatchers.IO) { doneBy(friend.target) }
         if (friend.undo) { media.holdYo(friend); return }
         sends.send(friend, began)
+    }
+    /** Sends a text as a Yo (`With` 1, spec 3.2): what a tap sends for a plain Yo, but never kept for a tap's retry --
+     *  that one goes again as a plain Yo, and the words with it. False when it did not go: the words stay. */
+    suspend fun sendText(friend: Friend, text: String): Boolean {
+        val began = sessions.now ?: return false
+        if (text.isBlank()) return false
+        if (friend.gone) { showSent(friend, copy(ProductText.NOT_ON_YO)); return false }
+        click()
+        var went = false
+        sends.send(friend, began, kind = MessageKind.Text(text), retry = false) { went = it }
+        return went
     }
     /** It is with the core: what its bar says, and what followed. */
     private suspend fun sent(friend: Friend, events: List<YoEvent>, began: Session<YoClient>, c: YoClient, said: (String) -> Unit) {
