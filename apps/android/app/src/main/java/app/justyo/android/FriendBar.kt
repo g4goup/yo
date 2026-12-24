@@ -19,7 +19,14 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -147,6 +154,9 @@ internal data class BarContent(
     val lines = if (friend.request) 2 else 1
 }
 
+/** The most a text may carry, in bytes of UTF-8 (spec 3.2, the core's own limit): about 333 CJK characters. */
+private const val MAX_TEXT_BYTES = 1000
+
 @Composable internal fun FriendBar(
     repo: Repository, bar: BarContent, color: Color, camera: Boolean, left: Boolean,
     onPress: (Boolean) -> Unit, onTap: () -> Unit, onMenu: () -> Unit, onUndo: () -> Unit,
@@ -159,6 +169,15 @@ internal data class BarContent(
     val resources = LocalResources.current
     val tapLabel = stringResource(if (friend.request) R.string.accept_and_yo else R.string.send_yo_action)
     val menuLabel = stringResource(R.string.contact_actions)
+    // A long press writes a text: a tap still sends a plain Yo, and the menu is one press away inside the dialog.
+    var textOpen by remember(friend.key) { mutableStateOf(false) }
+    // Kept when the dialog closes without a send, and when a send fails: a retry retypes nothing.
+    var draft by remember(friend.key) { mutableStateOf("") }
+    // A text a Yo brought, whole: the bar keeps its first 80 characters, this reads the rest of it.
+    val arrivalText = bar.row?.arrivalText.orEmpty()
+    var readOpen by remember(friend.key, arrivalText) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val longPress: (() -> Unit)? = if (friend.request) null else ({ textOpen = true })
     val currentPress by rememberUpdatedState(onPress)
     val currentTap by rememberUpdatedState(onTap)
     val currentHold by rememberUpdatedState(onHold)
@@ -197,10 +216,66 @@ internal data class BarContent(
     }.semantics { onClick(label = tapLabel) { currentTap(); true } }
     else Modifier.combinedClickable(
         interactionSource = null, indication = null, role = Role.Button,
-        onClick = onTap, onClickLabel = tapLabel, onLongClick = onMenu.takeUnless { friend.request },
+        onClick = onTap, onClickLabel = tapLabel, onLongClick = longPress,
         onLongClickLabel = menuLabel,
     )
 
+    if (textOpen) {
+        // Bytes, not characters: the core takes 1000 of UTF-8, about 333 CJK characters (spec 3.2).
+        val typed = draft.trim().toByteArray().size
+        val tooLong = typed > MAX_TEXT_BYTES
+        AlertDialog(
+            onDismissRequest = { textOpen = false },
+            title = { Text(friend.name) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        singleLine = false,
+                        isError = tooLong,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("$typed/$MAX_TEXT_BYTES")
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = typed > 0 && !tooLong,
+                    onClick = {
+                        val body = draft.trim()
+                        textOpen = false
+                        scope.launch { if (repo.sendText(friend, body)) draft = "" }
+                    },
+                ) { Text(stringResource(R.string.send_yo_action)) }
+            },
+            dismissButton = {
+                Row {
+                    if (arrivalText.isNotEmpty()) {
+                        TextButton(onClick = { readOpen = true }) { Text(stringResource(R.string.ui_view_text)) }
+                    }
+                    TextButton(onClick = { textOpen = false; onMenu() }) {
+                        Text(stringResource(R.string.contact_actions))
+                    }
+                }
+            },
+        )
+    }
+    // The whole of the last text, selectable (the system's own copy) rather than cut at the bar's one line.
+    if (readOpen) {
+        AlertDialog(
+            onDismissRequest = { readOpen = false },
+            title = { Text(friend.name) },
+            text = {
+                SelectionContainer {
+                    Text(arrivalText, Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { readOpen = false }) { Text(stringResource(R.string.ui_close)) }
+            },
+        )
+    }
     var pressed by remember(friend.key) { mutableStateOf(false) }
     val fill = remember(friend.key) { Animatable(0f) }
     LaunchedEffect(bar.recording) {
