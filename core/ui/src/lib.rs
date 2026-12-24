@@ -57,6 +57,7 @@ copy! {
     Sending => ("Sending", "Wird gesendet"),
     NotSent => ("Not Sent", "Nicht gesendet"),
     NotSentRetry => ("Not Sent · Tap to Retry", "Nicht gesendet · Tippen zum Wiederholen"),
+    NotDelivered => ("Not Delivered", "Nicht zugestellt"),
     WaitingToSend => ("Waiting to Send", "Wartet auf Senden"),
     ServerUnreachable => ("Couldn’t Reach the Server", "Server nicht erreichbar"),
     TooManyTries => ("Too Many Tries · Wait a Moment", "Zu viele Versuche · Kurz warten"),
@@ -87,9 +88,11 @@ copy! {
     ShareUnavailable => ("Sharing to Yo isn’t set up on this iPhone yet.", "Teilen mit Yo ist auf diesem iPhone noch nicht eingerichtet."),
     ShareAddFriend => ("Add a friend in Yo first.", "Füge zuerst einen Freund in Yo hinzu."),
     VideoTooLong => ("Video too long", "Video zu lang"),
+    VideoUnreadable => ("Can’t Open Video", "Video lässt sich nicht öffnen"),
     NotOnYo => ("Not on Yo", "Nicht auf Yo"),
     GroupEmpty => ("Group Is Empty", "Gruppe ist leer"),
     ConfirmNewKey => ("Confirm New Key", "Neuen Schlüssel bestätigen"),
+    ConfirmKey => ("Confirm Key", "Schlüssel bestätigen"),
     Blocked => ("Blocked", "Blockiert"),
     NeedsUpdate => ("Needs Update", "Update erforderlich"),
     AlreadyAdded => ("Already Added", "Bereits hinzugefügt"),
@@ -140,6 +143,8 @@ copy! {
     AccountBackup => ("Account Backup", "Kontobackup"),
     Done => ("Done", "Fertig"),
     ShowOrSaveKey => ("Show or Save Recovery Key", "Wiederherstellungsschlüssel anzeigen oder sichern"),
+    StorageFull => ("Phone Storage Full · Free Up Space", "Telefonspeicher voll · Speicher freigeben"),
+    StorageFullIPhone => ("iPhone Storage Full · Free Up Space", "iPhone-Speicher voll · Speicher freigeben"),
 }
 
 /// Why a user action did not happen, for the one red banner at the top (every action reports through it, none fails
@@ -164,6 +169,9 @@ pub enum Problem {
     WrongClock,
     /// Refused for good, or something else broke.
     Failed,
+    /// A photo or video could not be written: the phone's storage is full. The apps tell it once and take it away
+    /// when a write goes through again (iOS says "iPhone": `Text::StorageFullIPhone`).
+    StorageFull,
 }
 
 impl Problem {
@@ -179,6 +187,7 @@ impl Problem {
             Self::Waiting => Text::WaitingToSend,
             Self::WrongClock => Text::CheckDateTime,
             Self::Failed => Text::SomethingWentWrong,
+            Self::StorageFull => Text::StorageFull,
         }
         .get(lang)
     }
@@ -400,6 +409,31 @@ pub fn notification_summary_line(
     }
     line
 }
+
+/// The question behind "Not Delivered". The same whatever the reason, and none is hinted at: it may be a block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Undelivered {
+    pub title: String,
+    pub text: String,
+    pub as_request: String,
+    pub again: String,
+    pub cancel: String,
+}
+
+pub fn undelivered_question(name: &str) -> Undelivered {
+    Undelivered {
+        title: Text::NotDelivered.get(Language::English).into(),
+        text: format!(
+            "Your Yo to {name} couldn’t be delivered. If you send it as a request, Yo’s server can see it’s from you."
+        ),
+        as_request: "Send as Request".into(),
+        again: "Try Again".into(),
+        cancel: "Cancel".into(),
+    }
+}
+
+/// So soon after the question came, a tap was meant for the bar: it answers nothing.
+pub const QUESTION_GUARD_MS: u64 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -885,6 +919,9 @@ mod tests {
     #[test]
     fn media_limits_and_undo_bounds() {
         assert_eq!(video_limit_label(), "max 10 s");
+        // A video that cannot be opened is said so, never "too long" (that one is for a video longer than a Yo's).
+        assert_eq!(Text::VideoUnreadable.get(English), "Can’t Open Video");
+        assert_eq!(Text::VideoUnreadable.get(German), "Video lässt sich nicht öffnen");
         assert_eq!(VIDEO_LIMIT_BYTES, 9_000_000);
         assert_eq!(PHOTO_LONG_SIDE, 2048);
         assert_eq!(media_sign(Video), "🎥");
@@ -935,5 +972,11 @@ mod tests {
         assert!(!Problem::NotSent.passing() && !Problem::Failed.passing());
         assert_eq!(Problem::NoConnection.text(English), "No Connection");
         assert_eq!(Problem::Waiting.text(German), "Wartet auf Senden");
+        // A full phone: said until a write goes through again (the apps take it away then), never by the hub.
+        assert!(!Problem::StorageFull.passing());
+        assert_eq!(Problem::StorageFull.text(English), "Phone Storage Full · Free Up Space");
+        assert_eq!(Problem::StorageFull.text(German), "Telefonspeicher voll · Speicher freigeben");
+        assert_eq!(Text::StorageFullIPhone.get(English), "iPhone Storage Full · Free Up Space");
+        assert_eq!(Text::StorageFullIPhone.get(German), "iPhone-Speicher voll · Speicher freigeben");
     }
 }

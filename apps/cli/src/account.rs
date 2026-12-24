@@ -29,22 +29,12 @@ fn app_header() -> String {
     format!("yo/cli/{BUILD} {}", crate::VERSION)
 }
 
-/// Whether a request names `Yo-App` on itself (YoIP 4.1): a wrapped one (`/v1/ohttp`) names it only inside, and a
-/// ticket transfer carries the one sealed in its ticket (OyIP 4.1), so the TLS proxy sees neither's app and version.
-fn names_app_outside(path: &str) -> bool {
-    let route = path.split('?').next().unwrap_or(path);
-    route != "/v1/ohttp" && !route.starts_with("/v1/blobs/t/")
-}
-
 /// Where the account lives and how its hub is reached: flags, else the environment (`YO_STATE`, `YO_HUB`,
-/// `YO_HUB_KEYS`, `YO_TRUST_ROOTS`, `YO_ZK_PARAMS`; lists comma separated). `YO_RECOVERY_LOOKUPS` only from the
-/// environment.
+/// `YO_TRUST_ROOTS`, `YO_ZK_PARAMS`; lists comma separated). `YO_RECOVERY_LOOKUPS` only from the environment.
 #[derive(Clone)]
 pub struct Config {
     pub state: PathBuf,
     pub hub: Option<String>,
-    /// The hub's public keys, pinned (spec 4.1): the current one and a spare.
-    pub hub_keys: Vec<[u8; 32]>,
     /// The hub's sender-certificate trust roots (spec 4.1): without one no sealed Yo opens.
     pub trust_roots: Vec<[u8; 32]>,
     /// The hub's zkgroup public params (spec 3.4): without them no group.
@@ -52,13 +42,14 @@ pub struct Config {
     /// Roster lookups a day for messages from a replaced phone (`YO_RECOVERY_LOOKUPS`; else the core's 10): a bot the
     /// hub does not limit raises it, or messages from users with new phones wait for days.
     pub recovery_lookups: Option<u32>,
-    /// `--direct`: no Oblivious HTTP, every request straight to the hub (spec 4.1); the default wraps them.
-    pub direct: bool,
     /// The hub's OHTTP key configs (`--ohttp-key`, `YO_OHTTP_KEYS`): else those the core pins for the hub.
     pub ohttp_keys: Vec<Vec<u8>>,
     /// `YO_SMALL_ENVELOPES=1`: seal to the small first bucket (spec 4.1), once receivers take it.
     pub small_envelopes: bool,
 }
+
+/// The flag that pinned the hub's signing key, until the hub signed its answers no more: scripts may still give it.
+pub const HUB_KEY: &str = "--hub-key";
 
 /// `$XDG_DATA_HOME/yo`, else `~/.local/share/yo`.
 pub fn default_state() -> Option<String> {
@@ -98,8 +89,8 @@ fn lookups(text: &str) -> Result<u32, Failure> {
 }
 
 impl Config {
-    /// The global flags before the command (`--state`, `--hub`, `--hub-key`, `--trust-root`, `--zk-params`), the
-    /// environment for those not given; the rest of the arguments.
+    /// The global flags before the command (`--state`, `--hub`, `--trust-root`, `--zk-params`), the environment for
+    /// those not given; the rest of the arguments.
     pub fn parse(args: &[String]) -> Result<(Config, &[String]), Failure> {
         Config::parse_with(args, &|name| std::env::var(name).ok())
     }
@@ -117,22 +108,17 @@ impl Config {
         };
         let (mut state, mut hub) = (env("YO_STATE"), env("YO_HUB"));
         let mut profile = env("YO_PROFILE");
-        let (mut hub_keys, mut trust_roots, mut zk) = (Vec::new(), Vec::new(), env("YO_ZK_PARAMS"));
-        let (mut keys_given, mut roots_given) = (false, false);
+        let (mut trust_roots, mut zk, mut roots_given) = (Vec::new(), env("YO_ZK_PARAMS"), false);
         let mut i = 0;
-        let (mut direct, mut ohttp_keys) = (false, Vec::new());
+        let mut ohttp_keys = Vec::new();
         let config = |text: &str| oyip::unb64(text.trim()).map_err(|_| Failure::usage("--ohttp-key: base64url"));
         while let Some(flag) = args.get(i).filter(|a| a.starts_with("--")) {
-            if flag == "--direct" {
-                (direct, i) = (true, i + 1);
-                continue;
-            }
             let value = args.get(i + 1).ok_or_else(|| Failure::usage(format!("{flag}: missing value")))?.clone();
             match flag.as_str() {
                 "--state" => state = Some(value),
                 "--profile" => profile = Some(value),
                 "--hub" => hub = Some(value),
-                "--hub-key" => (keys_given, _) = (true, hub_keys.push(key32("--hub-key", &value)?)),
+                HUB_KEY => {} // from before, ignored (`main` says so)
                 "--trust-root" => (roots_given, _) = (true, trust_roots.push(key32("--trust-root", &value)?)),
                 "--zk-params" => zk = Some(value),
                 "--ohttp-key" => ohttp_keys.push(config(&value)?),
@@ -142,18 +128,12 @@ impl Config {
         }
         let hub = hub.unwrap_or_else(|| crate::pins::DEFAULT_HUB.to_owned());
         let pins = crate::pins::for_hub(&hub);
-        if !keys_given {
-            hub_keys = list("YO_HUB_KEYS").iter().map(|k| key32("YO_HUB_KEYS", k)).collect::<Result<_, _>>()?;
-        }
         if !roots_given {
             trust_roots =
                 list("YO_TRUST_ROOTS").iter().map(|k| key32("YO_TRUST_ROOTS", k)).collect::<Result<_, _>>()?;
         }
         // A known hub (live or dev) without pins given: those the apps pin.
         if let Some(pins) = pins {
-            if hub_keys.is_empty() {
-                hub_keys = pins.hub_keys.iter().map(|k| key32("pin", k)).collect::<Result<_, _>>()?;
-            }
             if trust_roots.is_empty() {
                 trust_roots = pins.trust_roots.iter().map(|k| key32("pin", k)).collect::<Result<_, _>>()?;
             }
@@ -180,17 +160,8 @@ impl Config {
             .or_else(default_state)
             .ok_or_else(|| Failure::usage("no account folder: use --state DIR or YO_STATE"))?;
         let hub = Some(hub.trim_end_matches('/').to_owned());
-        let config = Config {
-            state: state.into(),
-            hub,
-            hub_keys,
-            trust_roots,
-            zk_params,
-            recovery_lookups,
-            direct,
-            ohttp_keys,
-            small_envelopes,
-        };
+        let config =
+            Config { state: state.into(), hub, trust_roots, zk_params, recovery_lookups, ohttp_keys, small_envelopes };
         Ok((config, &args[i..]))
     }
 
@@ -237,12 +208,7 @@ fn control_path(state: &Path, runtime: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Direct requests use separate pools and TLS session caches (spec 1.1).
-struct Http {
-    signed: Line,
-    anonymous: Line,
-}
-
+/// A line of its own for signed and for anonymous requests, each with its pool and TLS session cache (spec 1.1).
 /// One client per line, built on its first request: HTTP/3 first, HTTP/2 when UDP does not get through.
 struct Line {
     base: String,
@@ -269,43 +235,17 @@ fn line_tls() -> Result<rustls::ClientConfig, String> {
 
 impl Transport for Line {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-        self.send(false, method, path, headers, body)
+        self.send(method, path, headers, body)
     }
 
-    /// The connection, and one request naming nobody (the hub's key, as the apps' checks): the front answers the
+    /// The connection, and one request naming nobody (the hub's features, as the apps' checks): the front answers the
     /// first request on a connection slower, so the first Yo pays neither that nor the handshake.
     fn warm(&self) {
-        let _ = self.send(false, "GET", oyip::net::hubsig::KEY_PATH, &[], &[]);
+        let _ = self.send("GET", oyip::net::api::FEATURES_PATH, &[], &[]);
     }
 
     fn get_into(&self, path: &str, sink: &mut dyn Write) -> Result<u16, String> {
-        self.send_into(false, "GET", path, &[], &[], sink, true)
-    }
-}
-
-impl Transport for Http {
-    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-        // Only what names nobody goes anonymously; a registration or a backup's fetch names the account (spec 1).
-        let signed = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("yo-device"));
-        let anonymous = !signed && oyip::net::api::anonymous(method, path);
-        let line = if anonymous { &self.anonymous } else { &self.signed };
-        line.send(signed, method, path, headers, body)
-    }
-
-    fn warm(&self) {
-        self.anonymous.warm();
-    }
-
-    /// A blob's fetch names nobody: anonymously, streamed; anything else as `request` sends it.
-    fn get_into(&self, path: &str, sink: &mut dyn Write) -> Result<u16, String> {
-        if !oyip::net::api::anonymous("GET", path) {
-            let response = self.request("GET", path, &[], &[])?;
-            if response.status == 200 {
-                sink.write_all(&response.body).map_err(|e| e.to_string())?;
-            }
-            return Ok(response.status);
-        }
-        self.anonymous.send_into(false, "GET", path, &[], &[], sink, true)
+        self.send_into("GET", path, &[], &[], sink, true)
     }
 }
 
@@ -314,16 +254,9 @@ impl Line {
         Self { base, client: OnceLock::new(), quic: OnceLock::new() }
     }
 
-    fn send(
-        &self,
-        signed: bool,
-        method: &str,
-        path: &str,
-        headers: &[(String, String)],
-        body: &[u8],
-    ) -> Result<Response, String> {
+    fn send(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
         let mut answer = Vec::new();
-        let status = self.send_into(signed, method, path, headers, body, &mut answer, false)?;
+        let status = self.send_into(method, path, headers, body, &mut answer, false)?;
         Ok(Response { status, body: answer })
     }
 
@@ -332,7 +265,6 @@ impl Line {
     #[allow(clippy::too_many_arguments)]
     fn send_into(
         &self,
-        signed: bool,
         method: &str,
         path: &str,
         headers: &[(String, String)],
@@ -340,12 +272,6 @@ impl Line {
         sink: &mut dyn Write,
         ok_only: bool,
     ) -> Result<u16, String> {
-        let mut headers = headers.to_vec();
-        // Its build, as an app names its own (spec 4.1), on what names the account anyway: never on an anonymous one,
-        // and never outside OHTTP's wrapping (`names_app_outside`).
-        if signed && names_app_outside(path) {
-            headers.push((oyip::net::api::HEADER_APP.to_owned(), app_header()));
-        }
         let quic = self.quic.get_or_init(|| line_tls().ok().and_then(|tls| crate::quic::Quic::new(&self.base, tls)));
         if let Some(quic) = quic {
             let started = std::time::Instant::now();
@@ -353,7 +279,7 @@ impl Line {
             let answer = quic.request_into(
                 method,
                 path,
-                &headers,
+                headers,
                 body,
                 Duration::from_secs(60),
                 MAX_RESPONSE,
@@ -395,7 +321,7 @@ impl Line {
             .map_err(Clone::clone)?;
         let url = format!("{}{}", self.base, path);
         let mut request = client.request(method.parse().map_err(|_| "method")?, url).body(body.to_vec());
-        for (name, value) in &headers {
+        for (name, value) in headers {
             request = request.header(name, value);
         }
         // Without the URL: a blob's path is its capability (spec 4.3), never for an error or a log.
@@ -451,26 +377,29 @@ pub(crate) fn vault_mode(config: &Config) -> Option<bool> {
     yo_core::Client::vault_mode(&Line::new(base)).ok().flatten()
 }
 
+/// The most members of a group as the hub names it (`/.well-known/yo-hub`): None not answered.
+pub(crate) fn group_size(config: &Config) -> Option<usize> {
+    let base = config.hub.clone()?;
+    yo_core::Client::hub_group_size(&Line::new(base)).ok()
+}
+
 pub(crate) fn transport(config: &Config) -> Result<Arc<dyn Transport>, Failure> {
     let base = config.hub.clone().ok_or_else(|| Failure::usage("no hub: use --hub URL or YO_HUB"))?;
     yo_core::timing::note("transport: building");
     let signed = Line::new(base.clone());
     let anonymous = Line::new(base);
-    if config.direct {
-        return Ok(Arc::new(Http { signed, anonymous }));
-    }
-    // Oblivious HTTP by default (spec 4.1), never falling back to direct requests.
+    // Oblivious HTTP (spec 4.1), never direct requests: the hub refuses them.
     let keys = match config.ohttp_keys.is_empty() {
         true => yo_core::ohttp::pinned(&signed.base),
         false => config.ohttp_keys.clone(),
     };
-    // None pinned for this hub: every request fails (never direct), until `--ohttp-key` or `--direct` is given.
+    // None pinned for this hub: every request fails (never direct), until `--ohttp-key` is given.
     yo_core::timing::note("transport: built");
     let ohttp = yo_core::ohttp::Ohttp::new(Arc::new(signed), Arc::new(anonymous), keys).with_app(&app_header());
     Ok(Arc::new(Named(ohttp)))
 }
 
-/// Its build on a signed request, inside the wrapping, as `Http` does directly.
+/// Its build on a signed request (spec 4.1), inside the wrapping only: the TLS proxy sees no app and no version.
 struct Named(yo_core::ohttp::Ohttp);
 
 impl Transport for Named {
@@ -572,7 +501,7 @@ fn directory_lock(dir: &Path) -> Result<Option<std::fs::File>, Failure> {
 }
 
 pub const SIGNOUT_PROMPT: &str =
-    "Sign out on this device? Its account files are deleted; you need your Recovery Key to sign in again.";
+    "Sign out on this device? Its account files are deleted. To sign in again you need your Recovery Key or another device.";
 
 /// Signs out: this device leaves the account at the hub, then its files go. The hub out of reach: nothing is deleted
 /// (the device would stay in the account, each Yo copied for it) and the failure says so; `local`: the files alone.
@@ -667,11 +596,9 @@ fn take_old_state(db: &Arc<StateDb>, old: &Path, key: [u8; 32]) -> Result<(), St
     std::fs::rename(old, old.with_extension("v2")).map_err(|e| e.to_string())
 }
 
-/// The pins, and for `listen --drain-media` no media keys kept.
+/// The pins and Yo's receipts, and for `listen --drain-media` no media keys kept.
 fn configure(client: &mut Client, config: &Config) -> Result<(), Failure> {
-    if !config.hub_keys.is_empty() {
-        client.set_hub_keys(config.hub_keys.clone());
-    }
+    yo_core::set_receipts(client);
     client.set_trust_roots(config.trust_roots.clone());
     if let Some(lookups) = config.recovery_lookups {
         client.set_recovery_lookups_per_day(lookups);
@@ -710,13 +637,17 @@ pub fn open(config: &Config) -> Result<Open, Failure> {
     match loaded {
         Loaded::Newer { word, state, records } => {
             note("open: loaded");
-            let (mut client, _) = Client::from_backed_snapshot(transport, *state, records, backing)?;
+            let (mut client, _) = Client::from_backed_snapshot(transport.clone(), *state, records, backing)?;
             note("open: client");
-            client.persist_to(Arc::new(DbStore::new(db, Some(word), None)), key)?;
+            let store = DbStore::new(db.clone(), Some(word), None);
+            #[cfg(debug_assertions)]
+            let store = crate::once::Dying(store);
+            client.persist_to(Arc::new(store), key)?;
             note("open: persist_to");
             configure(&mut client, config)?;
             let was_registering = client.is_registering();
-            client.finish_registration()?;
+            yo_core::registration::finish_at_opening(&mut client, transport.as_ref(), &db)
+                .map_err(|error| not_come_through(config, &db, error))?;
             if was_registering {
                 record_registration(config, &mut client);
             } else {
@@ -753,10 +684,48 @@ pub fn put_account_secret(config: &Config, secret: &[u8; 32]) -> Result<(), Fail
     let dir = &config.state;
     let io = |e: std::io::Error| Failure::new(format!("{}: {e}", dir.display()));
     if has_account(config) {
-        return Err(Failure::new("an account is here already: use --profile NAME or --state DIR"));
+        return Err(Failure::new("there is an account here already: use --profile NAME or --state DIR"));
     }
     private_dir(dir).map_err(io)?;
+    write_private(&dir.join(SIGNING_IN), b"").map_err(io)?;
     write_private(&dir.join("account"), secret).map_err(io)
+}
+
+/// The hub's answer to a registration just made.
+fn refused_here(config: &Config, db: &StateDb, error: Error) -> Failure {
+    not_come_through(config, db, yo_core::registration::answered(db, error))
+}
+
+/// Beside an account secret `signin` brought here, until the hub took this device.
+const SIGNING_IN: &str = "signing-in";
+
+/// A registration here failed with `error`. Its state gone with it (`registration`): no later command finishes it, and
+/// the secret a `signin` brought goes too, so the next one starts afresh. One that was here before stays, since it may be
+/// the only copy.
+fn not_come_through(config: &Config, db: &StateDb, error: Error) -> Failure {
+    if !matches!(db.word(), Ok(None)) {
+        return error.into();
+    }
+    if config.state.join(SIGNING_IN).exists() {
+        for name in ["account", "recovery", SIGNING_IN] {
+            let _ = std::fs::remove_file(config.state.join(name));
+        }
+    }
+    let again = if has_account(config) { "yo signup with its name" } else { "yo signin" };
+    let why = match &error {
+        Error::DeviceLimit(devices) if devices.len() < 16 => {
+            "the place of a device you removed is free after 10 minutes".to_owned()
+        }
+        Error::DeviceLimit(_) => "your account has 16 devices: remove one on another device".to_owned(),
+        Error::State => {
+            return Failure {
+                error: format!("the sign-in here did not go through: {again}"),
+                ..Failure::not_registered()
+            };
+        }
+        _ => return error.into(),
+    };
+    Failure::new(format!("{why}, then {again} again"))
 }
 
 /// A file of the directory, private (the recovery key).
@@ -818,13 +787,13 @@ pub fn register_with(config: &Config, username: &str, force: bool, legacy: Optio
     match loaded {
         Loaded::Newer { word, state, records } => {
             let (mut client, _) = Client::from_snapshot(transport, *state, records, false)?;
-            client.persist_to(Arc::new(DbStore::new(db, Some(word), None)), key)?;
+            client.persist_to(Arc::new(DbStore::new(db.clone(), Some(word), None)), key)?;
             configure(&mut client, config)?;
             if !client.is_registering() {
                 let name = client.username().unwrap_or("?").to_owned();
                 return Err(Failure::new(format!("already signed up as {name}")));
             }
-            client.finish_registration()?;
+            client.finish_registration().map_err(|error| refused_here(config, &db, error))?;
             record_registration(config, &mut client);
             Ok(Open::Opened(Box::new(Opened { client, _lock: lock })))
         }
@@ -844,8 +813,8 @@ pub fn register_into(
     let db = database(config, key)?;
     // Read on demand from the start (Oy 0.7.0): a device linked to an account of thousands of friends keeps them in its
     // database, not in memory, as `open` does after a restart.
-    let store = Arc::new(DbStore::new(db, None, None).read_on_demand());
-    let mut client = make(transport(config)?, store, key)?;
+    let store = Arc::new(DbStore::new(db.clone(), None, None).read_on_demand());
+    let mut client = make(transport(config)?, store, key).map_err(|error| refused_here(config, &db, error))?;
     configure(&mut client, config)?;
     record_registration(config, &mut client);
     Ok(Open::Opened(Box::new(Opened { client, _lock: lock })))
@@ -863,9 +832,10 @@ fn register_new(
     legacy: Option<[u8; 32]>,
 ) -> Result<Open, Failure> {
     // Read on demand from the start, as `register_into` and `open`.
-    let store = Arc::new(DbStore::new(db, None, None).read_on_demand());
+    let store = Arc::new(DbStore::new(db.clone(), None, None).read_on_demand());
     let mut client =
-        Client::register_username_saved(transport, store, key, username, account, legacy, None, Push::none(), None)?;
+        Client::register_username_saved(transport, store, key, username, account, legacy, None, Push::none(), None)
+            .map_err(|error| refused_here(config, &db, error))?;
     configure(&mut client, config)?;
     record_registration(config, &mut client);
     Ok(Open::Opened(Box::new(Opened { client, _lock: lock })))
@@ -878,6 +848,7 @@ fn own_device_path(config: &Config) -> std::path::PathBuf {
 /// Records this install's registration and best-effort removes its own previous never-fetched device of the same
 /// account. Failures stay queued for the next start and are never shown.
 fn record_registration(config: &Config, client: &mut Client) {
+    let _ = std::fs::remove_file(config.state.join(SIGNING_IN));
     let path = own_device_path(config);
     let prev = yo_core::own_device::OwnDeviceRecord::load(&path);
     let id = yo_core::own_device::device_key_hex(&client.device_key());
@@ -970,49 +941,62 @@ mod tests {
         assert_eq!((name, build.split('/').next(), version), (Some("yo"), Some("cli"), Some(crate::VERSION)));
     }
 
-    /// `Yo-App` only inside OHTTP: the outer request of a wrapped one and a ticket transfer name no app, so the TLS proxy
-    /// sees no app or version; a signed direct request still does.
-    #[test]
-    fn the_outer_request_names_no_app() {
-        use std::io::{BufRead, BufReader};
+    fn at(hub: String) -> Config {
+        Config {
+            state: PathBuf::new(),
+            hub: Some(hub),
+            trust_roots: Vec::new(),
+            zk_params: None,
+            recovery_lookups: None,
+            ohttp_keys: vec![yo_tests::ohttp_config()],
+            small_envelopes: false,
+        }
+    }
+
+    /// Passes every connection on to `hub` and keeps what the client sent on it, as the TLS proxy sees it.
+    fn watched(hub: &str) -> (String, Arc<std::sync::Mutex<Vec<u8>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let heads = std::thread::spawn(move || {
-            let mut heads = Vec::new();
-            for _ in 0..3 {
-                let (stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut head = String::new();
-                let mut length = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" || line.is_empty() {
-                        break;
+        let seen = Arc::<std::sync::Mutex<Vec<u8>>>::default();
+        let (hub, kept) = (hub.trim_start_matches("http://").to_owned(), seen.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let (mut client, mut hub) = (client.unwrap(), std::net::TcpStream::connect(&hub).unwrap());
+                let (mut answers, mut back) = (hub.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || std::io::copy(&mut answers, &mut back));
+                let kept = kept.clone();
+                std::thread::spawn(move || {
+                    let mut bytes = [0; 4096];
+                    while let Ok(n @ 1..) = client.read(&mut bytes) {
+                        kept.lock().unwrap().extend_from_slice(&bytes[..n]);
+                        if hub.write_all(&bytes[..n]).is_err() {
+                            break;
+                        }
                     }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                    head.push_str(&line.to_ascii_lowercase());
-                }
-                let mut body = vec![0; length];
-                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
-                (&stream).write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
-                heads.push(head);
+                });
             }
-            heads
         });
-        for (method, path) in [("POST", "/v1/ohttp"), ("PUT", "/v1/blobs/t/AAAA"), ("GET", "/v1/devices")] {
-            let line = Line::new(base.clone());
-            assert_eq!(line.send(true, method, path, &[], b"x").unwrap().status, 200);
+        (base, seen)
+    }
+
+    /// `Yo-App` only inside OHTTP: of all an account sends (signed, anonymous, a blob's transfers by ticket) no outer
+    /// request names the app, so the TLS proxy sees no app or version.
+    #[test]
+    fn the_outer_request_names_no_app() {
+        let hub = yo_tests::TestHub::start();
+        let (base, seen) = watched(&hub.url());
+        let line = transport(&at(base)).unwrap();
+        let name = yo_tests::username(yo_tests::random_u64() % 1_000_000_000);
+        let mut client = Client::register_username(line.clone(), &name, None, None, Push::none()).unwrap();
+        client.sync(0).unwrap();
+        let (media, sealed) = yo_core::media::seal(b"a photo", 1, 1).unwrap();
+        client.upload(&media, 1).unwrap().send(&sealed).unwrap();
+        assert!(yo_core::media::fetch(line.as_ref(), &media).unwrap().is_some());
+        let seen = String::from_utf8_lossy(&seen.lock().unwrap()).to_ascii_lowercase();
+        for outer in ["post /v1/ohttp ", "put /v1/blobs/t/", "get /v1/blobs/t/"] {
+            assert!(seen.contains(outer), "{outer}");
         }
-        let heads = heads.join().unwrap();
-        assert!(!heads[0].contains("yo-app:"), "wrapped: {}", heads[0]);
-        assert!(!heads[1].contains("yo-app:"), "ticket transfer: {}", heads[1]);
-        assert!(heads[2].contains(&format!("yo-app: {}", app_header()).to_ascii_lowercase()), "direct: {}", heads[2]);
-        assert!(
-            !names_app_outside("/v1/ohttp") && !names_app_outside("/v1/blobs/t/x?y") && names_app_outside("/v1/help/x")
-        );
+        assert!(!seen.contains("yo-app"), "named outside");
     }
 
     #[test]
@@ -1021,23 +1005,25 @@ mod tests {
         assert_eq!(lookups("many").unwrap_err().code, 2);
     }
 
-    /// A transport error names neither the hub nor the path: a blob's id lets anyone fetch and acknowledge it.
+    /// A transport error names neither the hub nor the path: a blob's ticket lets anyone fetch it. Neither where nobody
+    /// answers nor where the connection breaks off, whose error has the URL in it.
     #[test]
     fn a_transport_error_carries_no_url() {
-        let config = Config {
-            state: PathBuf::new(),
-            hub: Some("http://127.0.0.1:1".into()),
-            hub_keys: Vec::new(),
-            trust_roots: Vec::new(),
-            zk_params: None,
-            recovery_lookups: None,
-            direct: true,
-            ohttp_keys: Vec::new(),
-            small_envelopes: false,
-        };
-        let Err(error) = transport(&config).unwrap().request("GET", "/v1/blobs/SECRETID", &[], &[]) else {
-            panic!("port 1 answered")
-        };
-        assert!(!error.contains("SECRETID") && !error.contains("127.0.0.1"), "{error}");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let breaks = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        for hub in ["http://127.0.0.1:1".to_owned(), breaks] {
+            let line = Line::new(hub.clone());
+            let ticket = "/v1/blobs/t/SECRETID";
+            for answer in [
+                transport(&at(hub)).unwrap().request("GET", "/v1/blobs/SECRETID", &[], &[]).map(|r| r.status),
+                line.request("GET", ticket, &[], &[]).map(|r| r.status),
+                line.request("PUT", ticket, &[], b"sealed").map(|r| r.status),
+                line.get_into(ticket, &mut Vec::new()),
+            ] {
+                let error = answer.expect_err("nobody answers");
+                assert!(!error.contains("SECRETID") && !error.contains("127.0.0.1"), "{error}");
+            }
+        }
     }
 }

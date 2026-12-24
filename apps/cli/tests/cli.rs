@@ -158,6 +158,29 @@ fn commands_run_in_the_listener_while_it_listens() {
     let _ = std::fs::remove_dir_all(&yo.state);
 }
 
+/// A hub whose groups are smaller than the 20 a client begins with: too many is said with the hub's number, whether the
+/// client itself or the hub refused them.
+#[test]
+fn a_group_too_large_is_refused_with_the_hubs_number() {
+    let mut config = oy_hub::config::Config::for_tests();
+    config.yo_mut().group_size = 3;
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let yo = Yo::new(&hub);
+    yo.ok(&["register", &format!("Few{}", random_u64() % 1_000_000)]);
+    let people: Vec<Client> = (0..3).map(|_| someone(&hub)).collect();
+    let ids: Vec<&str> = people.iter().map(|c| c.user_id()).collect();
+    let strangers: Vec<String> = (1..=20u32).map(|i| format!("{i:032x}")).collect();
+    for members in [strangers.iter().map(String::as_str).collect(), ids.clone()] {
+        let (code, said) = yo.run(&[&["groups", "create", "Crowd"][..], &members].concat());
+        assert_ne!(code, 0);
+        assert!(said["error"].as_str().unwrap().contains("a group has 3 members at most"), "{said}");
+    }
+    let group = yo.ok(&["groups", "create", "Trio", ids[0], ids[1]]);
+    let (_, said) = yo.run(&["groups", "add", group["group"].as_str().unwrap(), ids[2]]);
+    assert!(said["error"].as_str().unwrap().contains("a group has 3 members at most"), "{said}");
+    let _ = std::fs::remove_dir_all(&yo.state);
+}
+
 /// `register` never replaces the device of a directory whose state it cannot open (its `key` lost or wrong) unless
 /// `--force`.
 #[test]
@@ -362,6 +385,71 @@ fn friends_who_added_each_other_send_no_requests_and_a_held_send_says_so() {
     assert!(held["retry_at_ms"].as_u64().is_some(), "{held}");
     let user_s = s.ok(&["whoami"])["user"].clone();
     assert_eq!(from_a(&b.ok(&["sync", "--wait", "1"]), &user_s), sent, "what waits at the hub's limit does not arrive");
+}
+
+/// Queued, but held (here: a friend whose app has no prekeys yet; a new key to confirm goes the same way): it waits and
+/// says so. As an error, the send would be made again and arrive twice.
+#[test]
+fn a_send_held_in_the_outbox_is_no_error() {
+    let dir = std::env::temp_dir().join(format!("yo-cli-held-{}", random_u64()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = oy_hub::config::Config::for_tests();
+    config.db_path = dir.join("hub.sqlite").to_string_lossy().into_owned();
+    let hub = TestHub::start_with(config.clone(), "127.0.0.1:0");
+    let yo = Yo::new(&hub);
+    yo.ok(&["register", &format!("Clig{}", random_u64() % 1_000_000)]);
+    let friend = someone(&hub);
+    let db = rusqlite::Connection::open(&config.db_path).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute(
+        "DELETE FROM account_prekey WHERE device_id IN (SELECT id FROM account_device WHERE user_id = ?1)",
+        [yo_tests::user_id(friend.user_id()).to_vec()],
+    )
+    .unwrap();
+    let held = yo.ok(&["send", friend.user_id()]);
+    assert_eq!(held, serde_json::json!({ "sent": false, "waiting": "outdated" }));
+    assert_eq!(yo.ok(&["status"])["waiting"], 1);
+    drop(hub);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// In a group one member's app is too old: the Yo waits for them, whoever comes first in the outbox. Then this device is
+/// removed: exit code 3, which stops a bot, never "it waits".
+#[test]
+fn a_group_send_says_who_it_waits_for_and_still_that_the_device_is_gone() {
+    let db_path = state_dir();
+    let mut config = oy_hub::config::Config::for_tests();
+    config.db_path = db_path.display().to_string();
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let yo = Yo::new(&hub);
+    let name = format!("Clig{}", random_u64() % 1_000_000);
+    let me = yo.ok(&["register", &name]);
+    let mut friends: Vec<_> = (0..3).map(|_| someone(&hub)).collect();
+    let ids: Vec<_> = friends.iter().map(|f| f.user_id().to_owned()).collect();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute(
+        "DELETE FROM account_prekey WHERE device_id IN (SELECT id FROM account_device WHERE user_id = ?1)",
+        [yo_tests::user_id(&ids[1]).to_vec()],
+    )
+    .unwrap();
+    // The first is a friend both ways: this device has their access key.
+    yo.ok(&["send", &ids[0]]);
+    friends[0].sync(0).unwrap();
+    friends[0].send_yo(me["user"].as_str().unwrap()).unwrap();
+    yo.ok(&["sync", "--wait", "1"]);
+    friends[0].sync(0).unwrap();
+    yo.ok(&["sync"]);
+    yo.run(&["groups", "create", "Trio", &ids[0], &ids[1], &ids[2]]);
+    let group = format!("group:{}", yo.ok(&["groups"])[0]["id"].as_str().unwrap());
+    assert_eq!(yo.ok(&["send", &group]), serde_json::json!({ "sent": false, "waiting": "outdated" }));
+    let secret: [u8; 32] = std::fs::read(yo.state.join("account")).unwrap().try_into().unwrap();
+    // This hub has one device for each account: signed in elsewhere, the one before is out. A Yo names no sender to the
+    // hub; the `410` comes after it is queued, as the friend's access key changed and the inbox is asked for the new one.
+    let _new = Client::register_username(Http::new(hub.url()), &name, Some(secret), None, Push::none()).unwrap();
+    friends[0].set_blocked(someone(&hub).user_id(), true).unwrap();
+    let (code, out) = yo.run(&["send", &group]);
+    assert_eq!(code, 3, "{out}");
 }
 
 /// A recipient whose inbox is full (`507`, spec 4.1: no device of theirs has room): `send` says it did not go and
@@ -903,51 +991,116 @@ fn a_signout_leaves_no_device_behind() {
 
 #[test]
 fn removed_as_inactive_shows_clear_message_and_gone_exit_code() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    let hub = TestHub::start();
+    const INACTIVE: &str =
+        "This device was removed because it wasn't used for a long time. Link it again from your other device.";
+    let mut config = oy_hub::config::Config::for_tests();
+    let db_path = state_dir();
+    config.db_path = db_path.display().to_string();
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
     let yo = Yo::new(&hub);
     let name = format!("Inact{}", random_u64() % 1_000_000);
     yo.ok(&["register", &name]);
 
-    let serve_410 = |body: &'static [u8]| -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let header =
-                    format!("HTTP/1.1 410 Gone\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(body);
-            }
-        });
-        format!("http://{addr}")
+    // Another phone takes the account: the device is gone, for no reason told.
+    let secret: [u8; 32] = std::fs::read(yo.state.join("account")).unwrap().try_into().unwrap();
+    Client::register_username(Http::new(hub.url()), &name, Some(secret), None, yo_core::Push::none()).unwrap();
+    let gone = || {
+        let out = yo.command().arg("devices").output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "expected GONE exit code");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1, "expected one clear line, got: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+        json["error"].as_str().unwrap().to_owned()
     };
+    assert_ne!(gone(), INACTIVE);
 
-    let inactive_url = serve_410(b"inactive");
-    let out = yo.command().env("YO_HUB", &inactive_url).args(["--direct", "devices"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(3), "expected GONE exit code");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines.len(), 1, "expected one clear line, got: {stderr}");
-    let json: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(
-        json["error"].as_str(),
-        Some("This device was removed because it wasn't used for a long time. Link it again from your other device.")
+    // Removed as dormant, as the hub's sweep notes it: told so.
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let noted = db.execute(
+        "INSERT INTO device_gone_reason(id, reason, at) SELECT id, 'inactive', gone_at FROM account_device_gone",
+        [],
     );
+    assert_eq!(noted.unwrap(), 1);
+    drop(db);
+    assert_eq!(gone(), INACTIVE);
 
-    let plain_url = serve_410(b"");
-    let out = yo.command().env("YO_HUB", &plain_url).args(["--direct", "devices"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(3), "expected GONE exit code");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_ne!(
-        json["error"].as_str(),
-        Some("This device was removed because it wasn't used for a long time. Link it again from your other device.")
-    );
-
+    drop(hub);
     let _ = std::fs::remove_dir_all(&yo.state);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+/// Hubs sign their answers no more: a script's `--hub-key` is ignored with a word on stderr, `YO_HUB_KEYS` without
+/// one, whatever they hold. `--direct` is gone: no such flag.
+#[test]
+fn hub_keys_from_before_are_ignored() {
+    let hub = TestHub::start();
+    let yo = Yo::new(&hub);
+    yo.registered_as(&format!("Keys{}", random_u64() % 1_000_000));
+    let run = |args: &[&str]| yo.command().env("YO_HUB_KEYS", "no key").args(args).output().unwrap();
+    let out = run(&["whoami"]);
+    assert_eq!((out.status.code(), out.stderr.as_slice()), (Some(0), &b""[..]));
+    let out = run(&["--hub-key", "AAAA", "--hub", &hub.url(), "--hub-key", "BBBB", "whoami"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "yo: --hub-key is no longer needed and ignored\n");
+    assert_eq!(run(&["--direct", "whoami"]).status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&yo.state);
+}
+
+/// A link into a full account is refused for good: no later command finishes it once a place is free, and `signin`
+/// starts afresh. An unfinished registration waits while the hub is out of reach.
+#[test]
+fn a_refused_link_is_not_finished_by_a_later_command() {
+    let mut cfg = oy_hub::config::Config::for_tests();
+    cfg.yo_mut().add_devices = true;
+    let hub = TestHub::start_with(cfg, "127.0.0.1:0");
+    let name = format!("Full{}", random_u64() % 1_000_000);
+    let mut old = Client::register_username(Http::new(hub.url()), &name, None, None, Push::none()).unwrap();
+    let secret = old.account_secret();
+    let join = || Client::register_username(Http::new(hub.url()), &name, Some(secret), None, Push::none());
+    for _ in 2..=16 {
+        join().unwrap();
+    }
+    let yo = Yo::new(&hub);
+    // `signin --link` until the other device approved it.
+    let mut link = yo.command();
+    link.args(["signin", "--link"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = link.spawn().unwrap();
+    let mut line = String::new();
+    let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
+    std::io::BufRead::read_line(&mut said, &mut line).unwrap();
+    let text = serde_json::from_str::<serde_json::Value>(&line).unwrap()["link"].as_str().unwrap().to_owned();
+    old.link_approve(&yo_core::link::offer(&text).unwrap()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert!(error.contains("16 devices"), "{error}");
+    assert!(!yo.state.join("account").exists(), "nothing of it is left");
+    assert_eq!(yo.run(&["friends"]).0, 4, "no account here");
+    assert_eq!(old.own_devices().unwrap().len(), 16);
+
+    // A sign-in whose request never got there, as a build of before left it: kept while the hub is out of reach, gone
+    // once it answers; the secret stays, for all this command knows the only copy.
+    std::fs::create_dir_all(&yo.state).unwrap();
+    std::fs::write(yo.state.join("account"), secret).unwrap();
+    let offline = |args: &[&str]| yo.command().env("YO_HUB", "http://127.0.0.1:9").args(args).output().unwrap();
+    assert!(!offline(&["register", &name]).status.success());
+    let out = offline(&["friends"]);
+    let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!((out.status.code(), &error["retryable"]), (Some(1), &serde_json::json!(true)), "{error}");
+    let (code, error) = yo.run(&["friends"]);
+    assert_eq!(code, 4, "{error}");
+    assert!(error["error"].as_str().unwrap().contains("did not go through"), "{error}");
+    assert!(yo.state.join("account").exists());
+    assert_eq!(old.own_devices().unwrap().len(), 16);
+
+    // A new account's, the same way: its name is not lost.
+    let new = Yo::new(&hub);
+    let fresh = format!("Fresh{}", random_u64() % 1_000_000);
+    let out = new.command().env("YO_HUB", "http://127.0.0.1:9").args(["register", &fresh]).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(new.ok(&["whoami"])["username"], fresh.as_str());
+    for yo in [&yo, &new] {
+        let _ = std::fs::remove_dir_all(&yo.state);
+    }
 }

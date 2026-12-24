@@ -11,15 +11,30 @@ import uniffi.oy.HttpTransport
 import uniffi.yo.helpDiagnostic
 import java.util.UUID
 
-/** Whitelist code locations only. Never retain exception messages, thread names, paths or memory. */
+/** Code locations and class names only. Never retain exception messages, thread names, file names, paths or memory. */
 internal object CrashFrames {
     private val unsafeMethod = Regex("[^A-Za-z0-9_$<>]")
+    private val safeName = Regex("[A-Za-z0-9_$.]{1,200}")
+    /** Any class's frame, as `Class.method:line`. The release build's classes are renamed by R8 (its mapping.txt, kept by
+     *  CI, puts them back), so no package is singled out: a name of anything but code characters is left out. */
     private fun frame(owner: String,method: String,line: Int): String? =
-        if(owner.startsWith("app.justyo.android.") || owner.startsWith("uniffi.yo."))
-            "$owner.${method.replace(unsafeMethod,"").take(100)}:$line" else null
-    fun javaFrames(error: Throwable): String = error.stackTrace.take(64).mapNotNull {
-        frame(it.className,it.methodName,it.lineNumber)
-    }.joinToString("\n")
+        if(safeName.matches(owner)) "$owner.${method.replace(unsafeMethod,"").take(100)}:$line" else null
+    private fun className(error: Throwable): String = error.javaClass.name.takeIf { safeName.matches(it) } ?: "Unnamed"
+    /** An uncaught exception's report: its class, and its frames, each cause below them by its class and frames
+     *  ("Caused by: ..."), never a message. Five deep at most, a loop ends at the first exception seen again. */
+    fun uncaught(error: Throwable): Pair<String,String> {
+        val lines=ArrayList<String>()
+        val seen=java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable,Boolean>())
+        var current: Throwable?=error
+        var depth=0
+        while(current!=null && depth<5 && seen.add(current)) {
+            if(depth>0) lines+="Caused by: ${className(current)}"
+            lines+=current.stackTrace.take(if(depth==0) 64 else 24).mapNotNull { frame(it.className,it.methodName,it.lineNumber) }
+            current=current.cause
+            depth++
+        }
+        return className(error) to lines.joinToString("\n")
+    }
     private val traceFrame = Regex("""at ([A-Za-z0-9_$.]+)\.([^\s.()/]+)\([^()]*:(-?\d+)\)""")
     fun anrFrames(trace: String): String = trace.lineSequence().dropWhile { !it.startsWith("\"main\"") }.drop(1)
         .takeWhile { it.isNotBlank() && !it.startsWith('"') }.mapNotNull {
@@ -183,17 +198,17 @@ class CrashReports(context: Context, private val transport: HttpTransport) {
         synchronized(CrashReports::class.java) { if(installed) return;installed=true }
         val previous=Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread,error ->
-            try { retain(payload(error.javaClass.name.takeIf { it.startsWith("java.") || it.startsWith("kotlin.") } ?: "Managed crash","Uncaught",CrashFrames.javaFrames(error))) }
+            try { val (exception,frames)=CrashFrames.uncaught(error);retain(payload(exception,"Uncaught",frames)) }
             finally { previous?.uncaughtException(thread,error) }
         }
     }
     companion object {
         private var installed=false
         /** The one place deciding which push fallbacks are expected, never reported (as iOS's Noise): the phone
-         * offline, the update the hub asks for (426), a limit (429), the proxy with the hub away (502, 504). The notification still shows, its count is
+         * offline or its clock wrong (the hub's certificate not valid by its date), the update the hub asks for (426), a limit (429), the proxy with the hub away (502, 504, and the edge's 520). The notification still shows, its count is
          * discarded. A problem, reported: the hub failing (500, 503), a storage failure, one that does not decrypt. */
         internal fun noise(code: String): Boolean = when (code) {
-            "network", "hubStatus/426", "hubStatus/429", "hubStatus/502", "hubStatus/504" -> true
+            "network", "clock", "hubStatus/426", "hubStatus/429", "hubStatus/502", "hubStatus/504", "hubStatus/520" -> true
             // Builds before 22 Nov counted every failure as this one code; such a count left on the phone says nothing.
             "pushSyncFailed" -> true
             else -> false

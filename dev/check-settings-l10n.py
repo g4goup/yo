@@ -36,10 +36,10 @@ CORE_UI = ROOT / "core/ui/src"
 IOS_DEV_ONLY = {"Hitches.swift", "PerfProbe.swift"}
 IOS_SCOPE = [p for p in sorted((IOS / "Sources/YoApp/Settings").glob("*.swift")) if p.name not in IOS_DEV_ONLY] + [
     IOS / f"Sources/YoApp/Account/{name}.swift"
-    for name in ["AccountPage", "AccountRecovery", "AccountSync", "Blocked", "Contacts", "Devices", "PasskeysPage", "SecureName",
+    for name in ["AccountPage", "AccountRecovery", "AccountSync", "Blocked", "Contacts", "DeviceLimit", "Devices", "PasskeysPage", "SecureName",
                  "Services"]
 ]
-ANDROID_SCOPE = [ANDROID / f"java/app/justyo/android/{name}.kt" for name in ["Profile", "Devices", "PasskeysPage", "Services", "SettingsLanguage"]]
+ANDROID_SCOPE = [ANDROID / f"java/app/justyo/android/{name}.kt" for name in ["Profile", "Devices", "PasskeysPage", "Services", "RoundTrip", "SettingsLanguage", "QrScanner"]]
 
 # Kept as they are in every language: "Yo" and the words with it, product and technical names Apple's and Google's
 # own settings keep in English, legal names. A literal made of these (and punctuation, numbers) is not UI text.
@@ -64,7 +64,7 @@ NOT_UI_BEFORE = re.compile(
 # A literal right before this is a key of a `when` (Android's page names, never shown).
 NOT_UI_AFTER = re.compile(r"^\s*->")
 # Lines that are about the app's own records or Android's page names (the settings' navigation), never shown.
-NOT_UI_LINE = re.compile(r"(\bLog\.\w\(|\bprint\(|HalfPages|DeviceTrail|\bpage in setOf\(|\btrail\b|UserDefaults|Diagnostics|HitchMonitor|payload\[|row\[|putBoolean|createTempFile|File\(|R\.font|uniffi\.)")
+NOT_UI_LINE = re.compile(r"(\bLog\.\w\(|\bprint\(|HalfPages|DeviceTrail|\bpage in setOf\(|\btrail\b|UserDefaults|Diagnostics|HitchMonitor|payload\[|row\[|putBoolean|createTempFile|File\(|ExitCount|R\.font|uniffi\.)")
 LIMIT_RATIO, LIMIT_SLACK, LIMIT_CHARS = 1.6, 8, 40
 # "Yo" as a word of its own (CJK letters around it count as a border).
 YO = re.compile(r"(?<![A-Za-z])Yo(?![A-Za-z])")

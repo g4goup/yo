@@ -18,6 +18,8 @@ extension FriendList {
       var modelPaused = false
       /// Something to it did not go: a tap retries it (the core's `ListRow.unsent`).
       var modelUnsent = false
+      /// Something to it was never delivered: a tap asks what to do (the core's `ListRow.undelivered`).
+      var modelUndelivered = false
       /// What the bar's one line tells (the core's): the title, or the Yos that came after it.
       var modelLine: ListLine = .title
       /// Photos and videos on their way out; the ring at the bar's left undoes them.
@@ -55,9 +57,34 @@ extension FriendList {
     /// Per friend, the last stack going out: the next waits for it, so they go in the order taken.
     @ObservationIgnored var releasing: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var awaitingThumbnail: Set<UUID> = []
+    /// The bars whose group was left: a stack of theirs going out stops (a bar's key never comes again).
+    @ObservationIgnored private(set) var left: Set<UUID> = []
+
+    /// What is under a bar's undo ring stays here. Only capture and export to cancel: no outbox entry or media key
+    /// exists during undo.
+    func undo(_ friend: Friend) {
+      let bar = of(friend)
+      for one in bar.outgoing { cancel(one) }
+      stackRounds[friend.key] = nil
+      bar.sendingBatch = nil
+      bar.outgoing = []
+      bar.countdownStarted = nil
+    }
+
+    /// Its group was left: nothing more goes to it, neither from under the ring nor what the ring let go already.
+    func leave(_ friend: Friend) {
+      left.insert(friend.key)
+      for one in of(friend).sendingBatch?.items ?? [] { cancel(one) }
+      undo(friend)
+    }
+
+    private func cancel(_ one: Outgoing) {
+      awaitingThumbnail.remove(one.id)
+      preparing.removeValue(forKey: one.id)?.cancel()
+    }
   }
 
-  struct Outgoing: Equatable {
+  struct Outgoing: Equatable, Identifiable {
     let id = UUID()
     let started = Date.now
     /// What the bar says meanwhile ("Sent 📷!").
@@ -75,6 +102,12 @@ extension FriendList {
     // "Not Sent · Tap to Retry": the tap sends what waits for it again, not one more.
     if bars.of(friend).modelUnsent, !cameraOn || picked.isEmpty, swiped == nil {
       retryUnsent(friend)
+      return
+    }
+    // "Not Delivered": it asks, also for the second of two quick taps; nothing goes by itself.
+    if bars.of(friend).modelUndelivered, !cameraOn, swiped == nil {
+      Haptic.tap()
+      undelivered = Undelivered(friend: friend)
       return
     }
 
@@ -99,28 +132,16 @@ extension FriendList {
       run(friend, BarSendText.sentYo, seconds: own.undoSeconds) { _ in
         Prepared(
           send: {
-            // A request past its bucket is no failure: it waits by itself and goes with their yes.
-            if let problem = await inbox.send(to: friend, accounts: accounts, friends: friends),
-              problem != Inbox.requestWaiting {
-              if problem == Inbox.groupEmpty { emptyGroup = friend }
-              showSent(to: friend, problem)
-              return false
-            }
-            return true
+            // One that waits (a request past its bucket: until its time or their yes) says so, never "Sent".
+            guard let problem = await inbox.send(to: friend, accounts: accounts, friends: friends) else { return .sent }
+            if problem == Inbox.groupEmpty { emptyGroup.found(friend) }
+            return problem == BarSendText.notSent ? .not : .says(problem)
           })
       }
       return
     }
     guard cameraOn || !library.isEmpty else {
-      showSent(to: friend, BarSendText.sentYo, thenOnTop: true)
-      Task {
-        if let problem = await inbox.send(to: friend, accounts: accounts, friends: friends) {
-          if problem == Inbox.groupEmpty { emptyGroup = friend }
-          showSent(to: friend, problem)
-        } else {
-          await sentYo()
-        }
-      }
+      Task { await sendYo(to: friend) }
       return
     }
     let client = accounts.client  // a photo waiting its undo time never goes from the next account
@@ -165,6 +186,36 @@ extension FriendList {
     Problems.shared.resolve(.notSent)
   }
 
+  /// A bar that said "Not Delivered" and was tapped.
+  struct Undelivered: Equatable {
+    let friend: Friend
+    let came = Date.now
+    var words: ProductUndelivered { productUndelivered(name: listBarTitle(name: friend.name, group: false, bot: friend.bot)) }
+    /// A quick second tap was meant for the bar: just after the question came its buttons send nothing.
+    var tooSoon: Bool { Date.now.timeIntervalSince(came) * 1000 < Double(productQuestionGuardMs()) }
+  }
+
+  func sendAgain(_ asked: Undelivered, asRequest: Bool) {
+    guard !asked.tooSoon else { return }
+    Haptic.sendClick()
+    let friend = asked.friend
+    Task {
+      let said = await inbox.sendAgain(friend, asRequest: asRequest, accounts: accounts, friends: friends)
+      if let said { showSent(to: friend, said, thenOnTop: said == BarSendText.sentYo) }
+    }
+  }
+
+  /// The bars of what nobody got say so until the person decided.
+  func syncUndelivered() {
+    let now = Set(
+      friends.all.filter { bar in !bar.blocked && bar.user.map(inbox.undelivered.users.contains) == true }.map(\.key.uuidString))
+    let before = listMedia.undelivered
+    guard now != before else { return }
+    listMedia.undelivered = now
+    for id in now.subtracting(before) { publish(listModel.undelivered(now: listNow, id: id, on: true)) }
+    for id in before.subtracting(now) { publish(listModel.undelivered(now: listNow, id: id, on: false)) }
+  }
+
   /// The bars of what waits after a failed try (photos, videos, Yos) say so until it went; one that went later
   /// tells it.
   func syncUnsent() {
@@ -186,13 +237,20 @@ extension FriendList {
   /// stands, then it rises (`yo_ui::list`); if it does not go, the bar says why instead and stays.
   func yoNow(_ bar: Friend) async {
     syncListFriends()  // the list model has the bar before its Yo is told
-    showSent(to: bar, BarSendText.sentYo, thenOnTop: true)
-    if let problem = await inbox.send(to: bar, accounts: accounts, friends: friends) {
-      if problem == Inbox.groupEmpty { emptyGroup = bar }
-      showSent(to: bar, problem)
-    } else {
-      await sentYo()
+    await sendYo(to: bar)
+  }
+
+  /// "Sent Yo" once the hub has it, never before; "Sending" where that takes a moment.
+  private func sendYo(to friend: Friend) async {
+    let slow = Task {
+      guard (try? await Task.sleep(for: .milliseconds(500))) != nil, !bars.of(friend).hasNotice else { return }
+      showSent(to: friend, BarSendText.sending)
     }
+    let problem = await inbox.send(to: friend, accounts: accounts, friends: friends)
+    slow.cancel()
+    if problem == Inbox.groupEmpty { emptyGroup.found(friend) }
+    showSent(to: friend, problem ?? BarSendText.sentYo, thenOnTop: problem == nil)
+    if problem == nil { await sentYo() }
   }
 
   /// The first Yo ever sent from this phone: what the friend gets, and how to get a Yo back with notifications off.
@@ -232,10 +290,10 @@ extension FriendList {
     let outbox = outbox
     return Prepared(
       send: {
-        guard client === accounts.client else { return false }
-        let sent = await outbox.sendOnce(file, to: friend.target, from: client, accounts: accounts, at: at)
-        if sent { Stats.sentYo(to: friend.name) }
-        return sent
+        guard client === accounts.client else { return .not }
+        let end = await outbox.sendOnce(file, to: friend.target, from: client, accounts: accounts, at: at)
+        if end == .sent { Stats.sentYo(to: friend.name) }
+        return end
       })
   }
 
@@ -295,7 +353,13 @@ extension FriendList {
       let client = accounts.client
       let at = Date.now
       run(friend, BarSendText.sentVideo, origin: origin, placeholder: camera.previewThumbnail()) { thumbnail in
-        guard let recording = await camera.stopVideo() else { return nil }
+        let recording: URL
+        switch await camera.stopVideo() {
+        case .file(let file): recording = file
+        // Held too briefly, or cut off before the first frame: no video, and nothing failed ("Canceled").
+        case .empty: return .nothing
+        case .failed: return nil
+        }
         Perf.mark("thumb.capture.done")
         defer { Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: recording) } }
         guard !Task.isCancelled else { return nil }
@@ -390,27 +454,46 @@ extension FriendList {
       let releasing = Task {
         await before?.value
         var failed = false
+        var says: String?
+        var went: [Outgoing] = []
         for one in stack {
-          guard let prepared = await bars.preparing.removeValue(forKey: one.id)?.value else {
+          let prepared = await bars.preparing.removeValue(forKey: one.id)?.value
+          if bars.left.contains(key) { return }
+          guard let prepared else {
             failed = true
             continue
           }
-          if !(await prepared.send()) { failed = true }
+          if prepared.nothing { continue }
+          switch await prepared.send() {
+          case .sent: went.append(one)
+          case .says(let words): says = words
+          case .not: failed = true
+          }
         }
+        // Asked while the bar still says "Sending": it goes from there to its end, never by way of "Sent".
+        let waits = !failed && says == nil && !went.isEmpty ? await waitsToSend(friend) : false
+        if bars.left.contains(key) { return }  // no bar to tell it on
         // Starts already counted every item: finish the batch once, without replaying those counts.
         if bar.sendingBatch?.id == batchID {
-          bar.sentStack = failed ? [] : bar.sendingBatch?.items ?? []
+          bar.sentStack = failed || waits ? [] : Recorded.sent(bar.sendingBatch?.items ?? [], went: went)
           bar.sendingBatch = nil
         }
-        // A request past the hub's bucket (spec 3.3) is not sent yet: it waits by itself, at once with their yes, and
-        // the bar says so, as for a Yo sent at once.
-        if !failed, let user = friend.user, let client = accounts.client,
-          (try? await Hub.run({ client.requestHeld(user: user) })) == true
-        {
+        // Only videos with no data: nothing went and nothing failed, as an undo.
+        if !failed, says == nil, went.isEmpty {
+          bar.sentStack = []
+          showSent(to: friend, BarSendText.canceled)
+          return
+        }
+        // The hub does not have it yet: it waits by itself, and the bar says so, as for a Yo sent at once.
+        if waits {
           showSent(to: friend, Inbox.requestWaiting)
           return
         }
-        showSent(to: friend, failed ? BarSendText.notSent : (stack.last?.text ?? BarSendText.notSent), thenOnTop: !failed)
+        // To a group nobody else is in: the bar says so, the list asks to delete it (`MediaOutbox.groupEmpty`).
+        if failed, emptyGroup.asked?.key == friend.key { return showSent(to: friend, Inbox.groupEmpty) }
+        // It waits, for their new key or their update: the bar says for what, no banner (nothing failed).
+        if !failed, let says { return showSent(to: friend, says) }
+        showSent(to: friend, failed ? BarSendText.notSent : (went.last?.text ?? BarSendText.notSent), thenOnTop: !failed)
       }
       bars.releasing[key] = releasing
       await releasing.value
@@ -470,26 +553,41 @@ extension FriendList {
 
   /// Prepared bytes, without an outbox entry or media key yet; `send` makes the attempt.
   struct Prepared {
-    let send: @MainActor () async -> Bool
+    let send: @MainActor () async -> SendEnd
+    /// Nothing to send (a video with no data): neither sent nor failed.
+    var nothing = false
+
+    static let nothing = Prepared(send: { .sent }, nothing: true)
   }
 
   func cancelSending(_ friend: Friend) {
-    let bar = bars.of(friend)
-    for one in bar.outgoing {
-      // Only capture and export to cancel: no outbox entry or media key exists during undo.
-      bars.awaitingThumbnail.remove(one.id)
-      bars.preparing.removeValue(forKey: one.id)?.cancel()
-    }
-    bars.stackRounds[friend.key] = nil
-    bar.sendingBatch = nil
-    bar.outgoing = []
-    bar.countdownStarted = nil
+    bars.undo(friend)
     showSent(to: friend, BarSendText.canceled)
+  }
+
+  /// Whether what was sent to `friend` is still in the outbox, by the core's word (`else`: no client to ask, so nobody
+  /// knows); what waits is sent again as a Yo's, one group member's too though another's went.
+  func waitsToSend(_ friend: Friend, else unknown: Bool = true) async -> Bool {
+    guard let client = await accounts.clientSoon(seconds: 5) else { return unknown }
+    let target = sendTarget(to: friend.target)
+    guard let (waits, waiting, unheld) = try? await Hub.run({
+      (client.sendWaits(target: target) != nil, client.waiting(), client.waitingUnheld())
+    }) else { return unknown }
+    if client === accounts.client {
+      inbox.noteWaiting(waiting, unheld: unheld, accounts: accounts, friends: friends)
+    }
+    return waits
+  }
+
+  /// Something that went from elsewhere or later: "Sent", unless it only reached the outbox.
+  func showGone(to friend: Friend, _ text: String, waits: Bool = true) async {
+    showSent(to: friend, await waitsToSend(friend, else: waits) ? Inbox.requestWaiting : text, thenOnTop: true)
   }
 
   /// Yos sent from outside the list (IntentSent), oldest first: the newest ends on top.
   func takeIntentSent() {
     guard scenePhase == .active else { return }
+    var gone: [(Friend, waits: Bool)] = []
     for sent in IntentSent.take() {
       let skeleton = Username.skeleton(sent.to)
       let bar = friends.all.first { $0.target == sent.to }
@@ -497,9 +595,12 @@ extension FriendList {
       guard let bar, !bar.blocked else { continue }
       // Its last Yo is when the extension sent it, not when the list heard of it; on top only if that was today.
       Stats.sent(to: bar.name, at: sent.at)
+      if let user = bar.user, let began = sent.began { inbox.sentElsewhere(to: user, from: began, accounts: accounts) }
       guard sent.at > .now - IntentSent.kept else { continue }
-      showSent(to: bar, BarSendText.sentYo, thenOnTop: true)
+      gone.append((bar, sent.waits == true))
     }
+    let bars = gone
+    if !bars.isEmpty { Task { for (bar, waits) in bars { await showGone(to: bar, BarSendText.sentYo, waits: waits) } } }
   }
 
   func showSent(to friend: Friend, _ text: String, thenOnTop: Bool = false) {

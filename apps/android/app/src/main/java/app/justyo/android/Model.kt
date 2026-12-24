@@ -106,6 +106,8 @@ data class Friend(
     val user: String? = null, val group: String? = null, val blocked: Boolean = false,
     val gone: Boolean = false, val request: Boolean = false, val keyChanged: Boolean = false,
     val undo: Boolean = false, val undoSeconds: Int = 2, val bot: Boolean = false,
+    /** A group with nobody else in it: it is deleted, not left. As the core has it, not stored. */
+    val alone: Boolean = false,
 ) {
     /** The name as shown: a group's with its "#", a bot's with its "/" (the core's rule). */
     val title get() = uniffi.yo.listBarTitle(name, group != null, bot)
@@ -125,19 +127,23 @@ data class Received(val id: String, val target: String, val sender: String, val 
     val video: Boolean, val duration: Int, val at: Long, val ready: Boolean = false, val consumed: Boolean = false)
 data class AppState(
     val byFriend: Map<String,Long> = emptyMap(), val lastSent: Map<String,Long> = emptyMap(),val lastReceived: Map<String,Long> = emptyMap(),
-    val deletion: uniffi.yo.ListDeletion? = null,
     val listRows: Map<String, uniffi.yo.ListRow> = emptyMap(), val lockedRow: String? = null,
     val loading: Boolean = true, val username: String? = null, val friends: List<Friend> = emptyList(),
     val busy: Boolean = false, val error: String? = null, val update: Boolean = false,
-    val broken: Boolean = false, val secured: Boolean = false, val recovery: String? = null,
+    val broken: Boolean = false, val brokenBy: String? = null, val secured: Boolean = false, val recovery: String? = null,
     /** iOS `wordsSaved`: false after "Turn Off Recovery Key" until the new key is saved; `recoveryPasskey`: the passkey
      *  still opens the backup then (no red badge, as iOS's `recoveryNeedsAttention`). */
     val recoverySaved: Boolean = true, val recoveryPasskey: Boolean = false,
+    /** With the vault: its note that the person has the recovery key (`showing`). */
+    val recoveryConfirmed: Boolean = false,
     /** Whether this device holds the account's vault (Oy spec 2.6). */
     val hasVault: Boolean = false,
     /** `updating`: an old install signs in again ("Yo is updating…"). `googleBackup`: wanted in Google's cloud;
      *  `backedUp`: it is there, end-to-end encrypted (else the red dot on the menu). */
-    val updating: Boolean = false, val googleBackup: Boolean = !BuildConfig.FLOSS, val backedUp: Boolean = !BuildConfig.FLOSS,
+    val updating: Boolean = false,
+    /** An unfinished registration waits for the hub (no network, or it is busy): why, for the page. */
+    val waiting: String? = null,
+    val googleBackup: Boolean = !BuildConfig.FLOSS, val backedUp: Boolean = !BuildConfig.FLOSS,
     /** Why it is not there: no screen lock, or Google's device backup is off (Block Store's cloud copy rides on it). */
     val backupMissingReason: CloudMissing? = null,
     val media: List<Received> = emptyList(),
@@ -153,22 +159,45 @@ data class AppState(
     val keyChanged: KeyChange? = null,
     /** A group with nobody else in it any more, after a Yo to it: asked whether to delete it (iOS). */
     val emptyGroup: Friend? = null,
+    /** A bar that said "Not Delivered" and was tapped: asked what to do with it. */
+    val undelivered: Friend? = null,
     /** The list's top line from the core: "Offline", a failed send's words (tap: try again), else none. */
     val banner: String? = null,
     /** An unread reply from the Yo team in the support chat (`/v1/help`, by the install id): the red dot on the menu,
      *  Send Feedback until the chat is opened. */
     val supportUnread: Boolean = false,
     val deviceAdded: Boolean = false,
+    /** Counts the account's devices that came or went, as this one hears of it. */
+    val devicesChanged: Int = 0,
     /** Counts a service's answers (connected, ended): Settings › Devices › Services reads them again. */
     val connectionsChanged: Int = 0,
 ) {
+    /** A device more: the bar, which may still stand from the one before, and what rests on their number. */
+    fun withDevice() = copy(deviceAdded = true, devicesChanged = devicesChanged + 1)
+    /** The account cannot be opened, for good: also after waiting for the hub, whose page would else stay for ever. */
+    fun cannotOpen(why: String, cause: Exception? = null) =
+        copy(loading = false, waiting = null, broken = true, brokenBy = cause?.let(YoWork::fallbackCode), error = why)
+    /** What a push's fallback counts meanwhile: why, by the exception's kind, never its text. */
+    val brokenCode: String get() = listOfNotNull("stateBroken", brokenBy).joinToString("/")
     /** What the list and the screens over it draw: without the counters and clocks every Yo and every sync change
      *  (stats, last sync). A Yo then recomposes the list once, not three or four times (each 4-16 ms on the A34). */
     fun forScreen() = copy(sent = 0, received = 0, byFriend = emptyMap(), lastSent = emptyMap(), lastReceived = emptyMap(), lastSync = null)
     /** Wanted in Google's cloud but not there (no screen lock, or Google's backup off): the red dot. Turned off by choice is no warning. */
     val backupMissing: Boolean get() = googleBackup && !backedUp
     /** The red 1 (iOS `recoveryNeedsAttention`): neither a passkey nor a saved recovery key can bring the account back. */
-    val recoveryNeedsAttention: Boolean get() = !recoveryPasskey && (!secured || !recoverySaved)
+    val recoveryNeedsAttention: Boolean get() = !recoveryPasskey && !recoveryKeyOn
+    /** The recovery key can bring the account back, and the person has it: the switch and the badge alike. */
+    val recoveryKeyOn: Boolean get() = RecoveryRules.keyOn(hasVault, recoveryConfirmed, secured, recoverySaved)
+    /** What the ways back rest on (`WaysBack`): any of it changed, and Security reads them again. The vault here, its
+     *  recovery key and passkeys, this phone's own cloud copy, and the devices. */
+    val waysKey: List<Any> get() = listOf(hasVault, secured, recoverySaved, recoveryConfirmed, recoveryPasskey, backedUp, devicesChanged)
+    /** The ways back as the vault's [doors] say, wherever this phone comes to hold it or reads it anew. */
+    fun showing(vault: Boolean, doors: List<uniffi.yo.YoVaultDoor>): AppState {
+        if (!vault) return copy(hasVault = false, recoveryConfirmed = false)
+        val key = doors.firstOrNull { it.kind.toInt() == 1 }
+        return copy(hasVault = true, secured = secured || key != null, recoveryConfirmed = key?.confirmed == true,
+            recoveryPasskey = doors.any { it.kind.toInt() == 2 })
+    }
 }
 
 data class KeyChange(val friend: Friend, val confirm: Boolean)

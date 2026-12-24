@@ -27,23 +27,20 @@ enum Hub {
   }
   static var transport: HubTransport { HubTransport(base: url) }
 
-  /// Keys each hub signs key-handing answers with (spec 4.1, `oy hub-key public`): the one in use and an offline
-  /// spare, so a replaced hub key needs no app update. A hub with none here is not checked.
-  static let keys: [String: [String]] = [
-    "hub.justyo.app": ["X7-jqvmZLam-Oh_4VKIB2ozPLUACspOZ2K09v5R5yyY", "NJRBNxJ12bZa1JK8fCLCGFTgM1oJ658mrwKYCdgbmHY"],
-    "dev.justyo.app": ["LPiW1TOvv_ricbn7bXmS_fNdVbgtEw_3o7OdelvEdVo", "nFQuDMd-2Ueoec6oYG-Ty7lHQELq1OHs4TVODmPmryg"],
-  ]
-
-  /// Sender-certificate trust roots (spec 4.1): in use and an offline spare. A hub with none fails closed: no sealed
+  /// Sender-certificate trust roots (spec 4.1): in use and an offline spare, then those of the service seed and its
+  /// spare, for the hub's change to a server certificate from the seed. A hub with none fails closed: no sealed
   /// Yo opens and every Yo goes identified.
   static let trustRoots: [String: [String]] = [
     "hub.justyo.app": [
       "yj7lt_zG5IrePgCcIsK7gQoVqFDsmOBfUvO4NyK1GF0",  // live: the root in use
       "mJjpj2WXfUy95PRcuA4tl9b_gZxJzRZhyGFq9iVglHU",  // live: the spare, kept offline
+      "3HgYx_QG93vH7s0dffekiDtUJklV1p2OLc8fJJUtjU8",  // live: from the service seed
+      "PDd2kPaQ6tFNeL6SjMIrdOFrXIRr5a6aGnAD4pF8mgc",  // live: from the spare seed
     ],
     "dev.justyo.app": [
       "kKVskVCuVwESdvLeYWAEVAQmT9mdwvkQ2uhOlnxXO3Q",  // dev: the root in use
       "Fj-t9EAOsTDPSHPT1Y39FdbcIvl2I7aEEdqlcRAQc0c",  // dev: the spare, kept offline
+      "9YVoNTbrmBmKdRfmALnZkjI9_JUuJ3qJjTnRpy6z5zE",  // dev: from the service seed (no spare seed)
     ],
   ]
 
@@ -70,16 +67,6 @@ enum Hub {
     } else {
       print("Yo: no group params pinned for \(host): no groups (Hub.zkParams)")
     }
-    let pinned = hubKeys
-    guard !pinned.isEmpty else { return }
-    Diagnostics.attempt({ try client.setHubKeys(keys: pinned) })
-  }
-
-  /// This hub's keys the app pins (spec 4.1): its signed answers (lookups, rosters, the backup's fetch) are taken
-  /// only when one of them signed; none for a hub not listed.
-  static var hubKeys: [Data] {
-    guard let host = url.host(), let texts = keys[host] else { return [] }
-    return texts.compactMap { Data(base64URL: $0) }.filter { $0.count == 32 }
   }
 
   /// A blocking core call on a core thread (CoreThreads): blocked on Swift's few shared threads, a burst of calls would
@@ -177,12 +164,18 @@ final class HubTransport: HttpTransport {
   /// Phone's Date & Time").
   /// The TLS failure carries the hub's certificate and it fails its trust evaluation (another certificate in the way:
   /// a proxy or a wrong one). Without a trust the handshake broke before one came: the network's.
-  static func certificateRefused(_ error: NSError) -> Bool {
+  static func certificateRefused(_ error: NSError) -> Bool { refusal(error) != nil }
+
+  /// Why the hub's certificate failed its trust evaluation (TLSRefusal: a foreign root, another name, other); nil
+  /// when it did not, or no trust came (the handshake broke before one: the network's).
+  static func refusal(_ error: NSError) -> TLSRefusal? {
     guard error.domain == NSURLErrorDomain,
       let value = error.userInfo[NSURLErrorFailingURLPeerTrustErrorKey],
       CFGetTypeID(value as CFTypeRef) == SecTrustGetTypeID()
-    else { return false }
-    return !SecTrustEvaluateWithError(value as! SecTrust, nil)
+    else { return nil }
+    var failure: CFError?
+    guard !SecTrustEvaluateWithError(value as! SecTrust, &failure) else { return nil }
+    return TLSRefusal(trustCode: failure.map { Int(CFErrorGetCode($0)) })
   }
 
   static func badDates(_ error: NSError) -> Bool {
@@ -209,7 +202,7 @@ final class HubTransport: HttpTransport {
   init(base: URL, timeout: TimeInterval = 70) {
     self.base = base
     self.timeout = timeout
-    // Oblivious HTTP to the hub's pinned key (spec 4.1); Yo Dev goes direct with YO_DIRECT=1 (measurements). The app
+    // Oblivious HTTP to the hub's pinned key (spec 4.1); Yo Dev goes direct with YO_DIRECT=1 (a hub before Oy v0.8.0). The app
     // names itself inside the wrapping too: the hub takes that one first.
     useApp(wire: AppUpdate.wire)
     useHub(url: base.absoluteString, direct: Hub.isDevApp && ProcessInfo.processInfo.environment["YO_DIRECT"] == "1")
@@ -231,15 +224,24 @@ final class HubTransport: HttpTransport {
     if status == 426 {
       Self.tooOld.store(true, ordering: .relaxed)
       AppUpdate.tooOld()
-      Diagnostics.record(NSError(domain: "HTTP", code: 426), place: "HubTransport.opened \(method) \(route)")
+      if !Noise.ownUpload(route) {
+        Diagnostics.record(NSError(domain: "HTTP", code: 426), place: "HubTransport.opened \(method) \(route)")
+      }
     }
-    if status >= 400, route != "/v1/help/error", route != "/v1/help/crash",
-      !Noise.status(status, method: method, route: route, signed: false)
-    {
-      Diagnostics.record(NSError(domain: "HTTP", code: Int(status)),
-        place: "HubTransport.request \(method) " + path.split(separator: "/").prefix(2).joined(separator: "/"))
+    let place = "HubTransport.request \(method) " + path.split(separator: "/").prefix(2).joined(separator: "/")
+    let later = openedLater()
+    let counted = Self.laters.withLock { $0.counted(method: method, path: path, later: later) }
+    if Noise.reported(status, method: method, path: path, anonymous: anonymousRequest(method: method, path: path),
+      later: later) {
+      Diagnostics.record(NSError(domain: "HTTP", code: Int(status)), place: place)
+    } else if let counted {
+      // One that stays is a problem, one report a day (`Laters`).
+      CountedErrors.record(domain: "HTTP", place: counted.place, code: counted.lasts ? "503 lasting" : "503 later",
+        expected: !counted.lasts)
     }
   }
+
+  private static let laters = Mutex(Laters())
 
   /// Signed and anonymous requests never share a connection, cookies, cache or credentials (spec 1).
   /// The two lines' sessions, replaced by `reconnect`: a session from before a suspension (or another network) may
@@ -248,6 +250,36 @@ final class HubTransport: HttpTransport {
 
   /// The inbox's waits under way; cut off by `reconnect`.
   private static let polls = Mutex<[URLSessionTask]>([])
+  /// Its looks without waiting; cut off by `renewed`.
+  private static let looks = Mutex<[URLSessionTask]>([])
+  private static let probe = HubProbe(sessions) { response in
+    if case .failed = said(response) { false } else { true }
+  }
+  /// The app is in front (never set in an extension): only there a silent nearest node is looked for.
+  static let front = Atomic(false)
+  private static let nodes = SilentNodes {
+    guard front.load(ordering: .relaxed) else { return false }
+    var request = URLRequest(url: Hub.url, timeoutInterval: 5)
+    request.httpMethod = "HEAD"
+    let started = ContinuousClock.now
+    guard let http = try? await sessions.freshData(for: request).1 as? HTTPURLResponse,
+      HubAnswer.of(status: UInt16(clamping: http.statusCode), retryAfter: false) == .reached,
+      front.load(ordering: .relaxed) else { return false }
+    // First: what ends now says nothing about the hub.
+    Availability.reached(started: started)
+    HubTrail.note?("the nearest node is silent")
+    return true
+  }
+  /// What may be asked twice and is answered at once: a delivery (it keeps its number), a lookup, a plain read.
+  private static func due(_ method: String, _ path: String, look: Bool) -> Bool {
+    switch method {
+    case "POST": path.hasPrefix("/v1/inbox/") || path == "/v1/lookup"
+    case "GET": look || ["/v1/devices", "/v1/storage", "/v1/vault", "/v1/username/"].contains { path.hasPrefix($0) }
+    default: false
+    }
+  }
+  /// New sessions after the probe found the ones of before silent: the inbox asks anew (the app).
+  nonisolated(unsafe) static var renewed: (@Sendable () -> Void)?
 
   /// Back in front or on another network: the connections from before (often dead after a suspension, where a request
   /// would hang until its timeout) are not used again, and the inbox's wait from before is cut off to be asked anew.
@@ -267,25 +299,39 @@ final class HubTransport: HttpTransport {
   }
 
   /// A public, account-free request primes the same pool used by sealed deliveries. It also says whether the hub can be
-  /// reached (`Availability`): "Offline" goes as soon as the hub answers, whatever else waits meanwhile.
+  /// reached (`Availability`): "Offline" goes as soon as the hub answers, whatever else waits meanwhile. Silent for 5 s, or
+  /// after a failure for 1 s, a fresh connection is asked too; that one failing never says "Offline" (`HubProbe`).
   static func warmAnonymous() async {
     var request = URLRequest(url: Hub.url, timeoutInterval: 10)
     request.httpMethod = "HEAD"
-    let started = ContinuousClock.now
-    do {
-      let (_, response) = try await sessions.anonymousData(for: request)
-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-      // The mesh's "later" (`request`) and a refusal such as 507 are answers too (HubAnswer).
-      let retryAfter = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After") != nil
-      switch HubAnswer.of(status: UInt16(clamping: status), retryAfter: retryAfter) {
+    let failed = await MainActor.run { Availability.shared.remote }
+    guard await probe.ask(request, fresh: HubProbe.fresh(failed: failed), told: { told($0, started: $1) }) else { return }
+    // Only the inbox's own requests end: a Yo or a photo on its way goes on where it is.
+    dropPolls()
+    for task in looks.withLock({ looks in defer { looks.removeAll() }; return looks }) { task.cancel() }
+    HubTrail.note?("silent connections: sessions \(sessions.generation)")
+    renewed?()
+  }
+
+  private static func told(_ answer: HubProbe.Answer, started: ContinuousClock.Instant) {
+    switch answer {
+    case .success(let response):
+      switch said(response) {
       case .reached, .later: Availability.reached(started: started)
       case .failed(let hub): Availability.network(true, clock: false, started: started, hub: hub)
       }
-    } catch {
+    case .failure(let error):
       // Cut off by `reconnect` or the phase's end (cancelled): says nothing about the hub.
       guard (error as? URLError)?.code != .cancelled else { return }
       Availability.network(true, clock: badDates(error as NSError), started: started)
     }
+  }
+
+  /// The mesh's "later" (`request`) and a refusal such as 507 are answers too (HubAnswer).
+  private static func said(_ response: URLResponse) -> HubAnswer {
+    let http = response as? HTTPURLResponse
+    return HubAnswer.of(status: UInt16(clamping: http?.statusCode ?? 0),
+      retryAfter: http?.value(forHTTPHeaderField: "Retry-After") != nil)
   }
 
   /// An account-free request of the app's own (the hub's `.well-known` files) on the anonymous line's warm
@@ -330,16 +376,16 @@ final class HubTransport: HttpTransport {
     let relayHost = headers.first(where: { $0.name == "oy-relay-host" })?.value
     let hints: Set<String> = ["yo-ohttp-line", "yo-ohttp-inner", "oy-relay-host"]
     let headers = headers.filter { !hints.contains($0.name) }
-    // Discovery, help, admin and ticket transfers go direct either way: only the routes OHTTP serves count.
+    // Discovery, admin and ticket transfers go direct either way: only the routes OHTTP serves count, help among them.
     if inner != nil {
       Self.relay.store(1, ordering: .relaxed)
     } else if outerPath.hasPrefix("/v1/"), !outerPath.hasPrefix("/v1/ohttp"), !outerPath.hasPrefix("/v1/blobs/t/"),
-      !outerPath.hasPrefix("/v1/help/"), !outerPath.hasPrefix("/v1/admin")
+      !outerPath.hasPrefix("/v1/admin")
     {
       Self.relay.store(2, ordering: .relaxed)
     }
-    // After a 426 nothing more goes until `reconnect`, but the diagnostics that tell of it.
-    guard !Self.unsupported || outerPath.hasPrefix("/v1/help/") else {
+    // After a 426 nothing more goes until `reconnect`, reports neither (the hub answers them 426 too): they wait.
+    guard !Self.unsupported else {
       return HttpResult(status: 426, body: Data(), error: nil, headers: [])
     }
     guard let url = Self.url(outerPath, base: base, relay: relayHost) else {
@@ -374,11 +420,12 @@ final class HubTransport: HttpTransport {
     // The inbox without waiting (the look after a failure, back in front, a push's pass) answers at once, a few
     // envelopes at most: 15 s, not the long wait's 70. One on a connection dead without saying so held the inbox's
     // next look for 85 s.
-    if method == "GET", path.hasPrefix("/v1/inbox?wait=0") {
+    let look = method == "GET" && path.hasPrefix("/v1/inbox?wait=0")
+    if look {
       request.timeoutInterval = min(request.timeoutInterval, 15)
     }
     let task = Self.sessions.task(request, anonymous: anonymous)
-    let diagnosticUpload = path == "/v1/help/error" || path == "/v1/help/crash"
+    let diagnosticUpload = Noise.ownUpload(path)
     let attestation = route == "/v1/attest" || route == "/v1/attest/challenge"
     // Only static route components: never account, blob, group or username path values.
     let codePlace = "HubTransport.request \(method) " + path.split(separator: "/").prefix(2).joined(separator: "/")
@@ -404,16 +451,24 @@ final class HubTransport: HttpTransport {
       done.signal()
     }
     if longPoll { Self.polls.withLock { $0.append(task) } }
+    if look { Self.looks.withLock { $0.append(task) } }
     // The trail (HubTrail): the route without ids, how it went (signed or anonymous, OHTTP, a long wait, in a turn).
     let kind = [anonymous ? "anon" : "signed", inner != nil ? "ohttp" : nil, longPoll ? "wait" : nil,
       access != nil ? "turn \(Int(request.timeoutInterval)) s" : nil].compactMap { $0 }.joined(separator: ",")
     let traced = HubTrail.started?(method, path, kind)
+    // Wrapped ones at the nearest node; a large one may only be slow on its way up.
+    let atNode = relayHost.flatMap { node in
+      inner == nil ? nil : Self.nodes.begin(task, node: node, due: body.count <= 65_536 && Self.due(method, path, look: look),
+        wait: longPoll)
+    }
+    defer { if let atNode { Self.nodes.end(atNode) } }
     do {
       if let access { try access.start(task) }
       else { task.resume() }
     } catch {
       task.cancel()
       if longPoll { Self.polls.withLock { $0.removeAll { $0 === task } } }
+      if look { Self.looks.withLock { $0.removeAll { $0 === task } } }
       if let traced { HubTrail.ended?(traced, "turn ended") }
       return HttpResult(status: 0, body: Data(), error: "shared storage time ended", headers: [])
     }
@@ -425,6 +480,10 @@ final class HubTransport: HttpTransport {
       task.cancel()
       _ = done.wait(timeout: .now() + 5)
     }
+    if let error = answer.result.error {
+      let told = HubAnswer.told(error, failure: answer.failure, timedOut: cut || atNode?.lost == true)
+      answer.result = HttpResult(status: 0, body: Data(), error: told, headers: [])
+    }
     if let traced {
       let status = answer.result.status
       HubTrail.ended?(traced, (cut ? "cut off, " : "") + (status > 0 ? "\(status)" : answer.failure ?? "no answer"))
@@ -432,6 +491,7 @@ final class HubTransport: HttpTransport {
     let took = started.duration(to: .now).components
     turn?.note(codePlace, seconds: Double(took.seconds) + Double(took.attoseconds) / 1e18)
     if longPoll { Self.polls.withLock { $0.removeAll { $0 === task } } }
+    if look { Self.looks.withLock { $0.removeAll { $0 === task } } }
     if access?.expired == true {
       // Not reported: the caller tries again in its next turn.
       return HttpResult(status: 0, body: Data(), error: "shared storage time ended", headers: [])
@@ -508,10 +568,16 @@ final class HubTransport: HttpTransport {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
       let dates = (error as NSError?).map(HubTransport.badDates) ?? false
-      if let error = error as NSError?, let diagnosticPlace,
-        !Noise.urlError(domain: error.domain, code: error.code, badDates: dates,
-          refused: HubTransport.certificateRefused(error)) {
-        Diagnostics.record(error, place: diagnosticPlace)
+      if let error = error as NSError?, let diagnosticPlace {
+        let refusal = dates ? nil : HubTransport.refusal(error)
+        if let refusal {
+          // The hub's certificate refused (the phone's clock is right): counted by the trust's reason, once a day for
+          // every route; a network's own root expected, another name or reason a problem.
+          CountedErrors.record(domain: error.domain, place: TLSRefusal.place, code: refusal.code(error.code),
+            expected: refusal.expected)
+        } else if !Noise.urlError(domain: error.domain, code: error.code, badDates: dates) {
+          Diagnostics.record(error, place: diagnosticPlace)
+        }
       }
       if tooLarge {
         if let diagnosticPlace { Diagnostics.record(NSError(domain: "HubTransport", code: 413), place: diagnosticPlace) }

@@ -2,16 +2,19 @@
 
 /// The transport, the keychain item and the generic helpers are the client core's (namespace `oy`).
 pub use oy_client::bindings::{Header, HttpResult, HttpTransport};
+use std::collections::HashSet;
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::Instant;
 use yo_core::backup::{Door, PasskeyDoor};
+use yo_core::bots::Friend as FriendInfo;
 use yo_core::connect::ConnectionInfo;
 use yo_core::groups::GroupView;
 use yo_core::security::SecurityStatus;
 use yo_core::shared;
 use yo_core::statedb::{DbStore, Loaded};
-use yo_core::storage::FriendInfo;
-use yo_core::Connections;
+use yo_core::{Bots, Connections};
 use yo_core::{Client, ContactInfo, Content, Event, SessionInfo};
 
 uniffi::setup_scaffolding!();
@@ -19,7 +22,11 @@ uniffi::setup_scaffolding!();
 mod android;
 #[cfg(test)]
 mod attestation_tests;
+#[cfg(test)]
+mod help_tests;
 mod keychain;
+#[cfg(test)]
+mod later_tests;
 mod list;
 #[cfg(test)]
 mod name_field_tests;
@@ -27,11 +34,13 @@ mod product;
 mod qr;
 #[cfg(test)]
 mod relay_tests;
+mod undelivered;
 mod vault;
 pub use keychain::*;
 pub use list::*;
 pub use product::*;
 pub use qr::*;
+pub use undelivered::*;
 pub use vault::*;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -54,9 +63,12 @@ pub enum YoError {
     /// The contact's app is too old: the Yo waits in the outbox until it is updated.
     #[error("the contact must update Yo")]
     Outdated,
-    /// A verified contact's key changed: `confirm_identity` first.
+    /// A verified contact's key changed: `confirm_identity` first. Nothing was queued.
     #[error("identity not confirmed")]
     Unconfirmed,
+    /// The same, found as this message was delivered: it waits in the outbox and goes once the key is confirmed.
+    #[error("held until the identity is confirmed")]
+    Held,
     #[error("this device was replaced")]
     Replaced,
     /// The account has the most devices (multi-device): register again with `replace` naming one of these.
@@ -90,6 +102,8 @@ impl From<yo_core::Error> for YoError {
             E::Network(message) => YoError::Network { message },
             E::Clock => YoError::Clock,
             E::Refused(status) => YoError::Refused { status },
+            // The address's limit, by the hub or in front of it: "too many tries", never "no connection".
+            E::Limited(_) => YoError::Refused { status: 429 },
             E::NoSuchAccount => YoError::NotOnYo,
             E::Blocked => YoError::Blocked,
             E::GroupEmpty => YoError::GroupEmpty,
@@ -170,6 +184,14 @@ pub trait StateLock: Send + Sync {
     fn held(&self) -> bool;
     /// Gives it back. `saved`: the state was written in the turn (the other processes may want to look).
     fn unlock(&self, saved: bool);
+    /// What the turn is at now, told as it begins and as it goes on: places in the code only ("lib.rs:12 waits for
+    /// lib.rs:34"), for the report of a turn held long.
+    fn doing(&self, step: String);
+}
+
+/// A place in the code as reports name it: the file's name and the line.
+fn place(at: &Location<'_>) -> String {
+    format!("{}:{}", at.file().rsplit(['/', '\\']).next().unwrap_or_default(), at.line())
 }
 
 /// The turn held, given back when dropped (also when the step panics), saying whether the step wrote.
@@ -195,6 +217,100 @@ impl Drop for Turn<'_> {
     }
 }
 
+/// One Yo that more than one process may try to send (a widget's, cut off by iOS, then the app): kept by the app where
+/// all of them see it. Every call comes in the turn (`StateLock`), so `take` gives it to one of them only.
+#[uniffi::export(with_foreign)]
+pub trait OneSend: Send + Sync {
+    /// Takes it to queue it. False: another has, or its time is over.
+    fn take(&self) -> bool;
+    /// Nothing was queued after `take`: it is there to be taken again.
+    fn put_back(&self);
+    /// It is in the saved outbox: it goes from there, never sent a second time.
+    fn queued(&self);
+}
+
+/// A send's steps, noting whether a step after its Yo was queued found no turn (`Locked::forget`).
+struct Sending<'a> {
+    client: &'a YoClient,
+    target: &'a shared::Target,
+    left: AtomicBool,
+    /// A step queued something for the target.
+    queued: AtomicBool,
+    /// Saved with what a step queues (`Client::for_command`).
+    number: Option<&'a str>,
+}
+
+impl<'a> Sending<'a> {
+    fn new(client: &'a YoClient, target: &'a shared::Target, queued: bool) -> Self {
+        Sending { client, target, left: AtomicBool::new(false), queued: AtomicBool::new(queued), number: None }
+    }
+
+    /// What a send answers: with its Yo in the saved outbox it succeeded (spec 3.2), though the turn was taken back
+    /// before the hub's answer could be. Told as failed, it would be sent a second time.
+    fn answer(&self, sent: Result<Vec<Event>, YoError>) -> Result<Vec<YoEvent>, YoError> {
+        match sent {
+            Err(_) if self.left.load(Ordering::Relaxed) => Ok(Vec::new()),
+            Err(YoError::Unconfirmed) if self.queued.load(Ordering::Relaxed) => Err(YoError::Held),
+            sent => events(Ok(sent?)),
+        }
+    }
+}
+
+impl shared::Locked for Sending<'_> {
+    type Content = Content;
+    type Error = YoError;
+
+    fn step<T>(&self, step: impl FnOnce(&mut Client) -> T) -> Result<T, YoError> {
+        self.client.with(|c| {
+            let before = waits_for(c, self.target);
+            let done = c.for_command(self.number, step);
+            self.queued.fetch_or(waits_for(c, self.target) > before, Ordering::Relaxed);
+            done
+        })
+    }
+
+    fn forget(&self, deliveries: &yo_core::Deliveries) {
+        self.left.store(true, Ordering::Relaxed);
+        self.client.forget(deliveries);
+    }
+}
+
+/// How much waits in the outbox for `target`: more after a send that failed, and its message is there.
+fn waits_for(c: &Client, target: &shared::Target) -> usize {
+    waiting_entries(c, target).iter().map(|e| e.count).sum()
+}
+
+fn waiting_entries(c: &Client, target: &shared::Target) -> Vec<yo_core::OutboxEntry> {
+    let (user, group) = match target {
+        shared::Target::User(to) if Client::is_user_id(to) => (Some(to.to_lowercase()), None),
+        shared::Target::User(name) => (c.pinned_contact(name), None),
+        shared::Target::Group(id) => (None, Some(id)),
+    };
+    let ours = |e: &yo_core::OutboxEntry| match group {
+        Some(id) => e.group.as_ref() == Some(id),
+        None => e.group.is_none() && user.as_ref() == Some(&e.user),
+    };
+    c.outbox_view().into_iter().filter(ours).collect()
+}
+
+/// Whether the hub has nothing yet of what was sent to `target`: a group's reached someone once it took one member's.
+fn all_waits(c: &Client, target: &shared::Target) -> bool {
+    let waiting = waiting_entries(c, target);
+    let shared::Target::Group(id) = target else { return !waiting.is_empty() };
+    let groups = c.groups();
+    let Some(group) = groups.iter().find(|g| g.id == *id) else { return !waiting.is_empty() };
+    let mut others = group.members.iter().filter(|m| *m != c.user_id()).peekable();
+    others.peek().is_some() && others.all(|m| waiting.iter().any(|e| e.user == *m))
+}
+
+/// A step of `send_once`.
+enum Once {
+    /// Another has it, or its time is over.
+    NotOurs,
+    Queued(yo_core::Deliveries),
+    /// No session yet: nothing changed.
+    NoSession,
+}
 /// Around each access to a `StateDb` (iOS: background time, so the app is never suspended inside SQLite with a lock on
 /// the shared database, 0xdead10cc). `begin` false refuses the access; `end` follows every accepted one, its
 /// connection closed.
@@ -223,7 +339,47 @@ pub trait StateDiagnostics: Send + Sync {
 
 /// The account's state, one SQLite database (WAL) the app and its extensions share, opened by each process.
 #[derive(uniffi::Object)]
-pub struct StateDb(Arc<yo_core::statedb::StateDb>);
+pub struct StateDb(Arc<yo_core::statedb::StateDb>, Mutex<Option<Client>>);
+
+impl StateDb {
+    /// A registration the hub answered (`registration::answered`). One refused for good goes from the database;
+    /// `register_replacing_db` still has it, in memory only.
+    fn answered(&self, key: &[u8; 32], http: &Arc<dyn yo_core::Transport>, error: yo_core::Error) -> YoError {
+        if let yo_core::Error::DeviceLimit(_) = &error {
+            *self.aside() = self.unanswered(key, http).unwrap_or_default();
+        }
+        yo_core::registration::answered(&self.0, error).into()
+    }
+
+    /// The registration the hub has not answered yet, none if there is no state or it signed in. It saves nothing.
+    fn unanswered(&self, key: &[u8; 32], http: &Arc<dyn yo_core::Transport>) -> yo_core::Result<Option<Client>> {
+        let Loaded::Newer { state, records, .. } = self.0.load(None, key)? else { return Ok(None) };
+        let (client, _) = Client::from_snapshot(http.clone(), *state, records, false)?;
+        Ok(client.is_registering().then_some(client))
+    }
+
+    fn aside(&self) -> MutexGuard<'_, Option<Client>> {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A registration given up (`StateDb::give_up_registration`), gone from the database.
+#[derive(uniffi::Object)]
+pub struct YoGivenUp(Mutex<Client>);
+
+#[uniffi::export]
+impl YoGivenUp {
+    /// The hub may have taken the device though its answer was lost: it leaves the account, asked once. Only ever this
+    /// registration's own device, whose keys were nowhere else. True: gone there. False: the hub has none, or keeps it
+    /// (an account's only device; with the vault in force, where Devices removes it).
+    pub fn leave(&self) -> Result<bool, YoError> {
+        let mut client = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match client.leave() {
+            Err(yo_core::Error::Refused(401)) => Ok(false),
+            left => Ok(left?),
+        }
+    }
+}
 
 #[uniffi::export]
 impl StateDb {
@@ -236,7 +392,7 @@ impl StateDb {
     ) -> Result<Arc<Self>, YoError> {
         let report: yo_core::statedb::Report = Arc::new(move |kind| diagnostics.failure(kind));
         let db = yo_core::statedb::StateDb::open_fresh(path, key_of(state_key)?, report)?;
-        Ok(Arc::new(Self(Arc::new(db))))
+        Ok(Arc::new(Self(Arc::new(db), Mutex::new(None))))
     }
 
     /// Every later access to this database runs within `access`.
@@ -254,8 +410,23 @@ impl StateDb {
         Ok(self.0.registered::<Content>()?)
     }
 
+    /// Given up by the person (Cancel): a registration the hub has not answered yet goes, so no later start finishes it.
+    /// None if there was none; a state that signed in stays. Its `leave` is for after, off the person's way.
+    pub fn give_up_registration(
+        &self,
+        transport: Arc<dyn HttpTransport>,
+        state_key: Vec<u8>,
+    ) -> Result<Option<Arc<YoGivenUp>>, YoError> {
+        *self.aside() = None;
+        let http: Arc<dyn yo_core::Transport> = wire(transport);
+        let Some(client) = self.unanswered(&key_of(state_key)?, &http)? else { return Ok(None) };
+        self.0.clear()?;
+        Ok(Some(Arc::new(YoGivenUp(Mutex::new(client)))))
+    }
+
     /// Signed out: the state goes. Every client on it is closed at its next step.
     pub fn clear(&self) -> Result<(), YoError> {
+        *self.aside() = None;
         Ok(self.0.clear()?)
     }
 }
@@ -264,6 +435,8 @@ impl StateDb {
 struct Shared {
     store: Arc<DbStore>,
     lock: Option<Arc<dyn StateLock>>,
+    /// Linked into an account with a vault (`YoClient::in_vault`).
+    admitted: bool,
 }
 
 impl Shared {
@@ -271,13 +444,57 @@ impl Shared {
         let held = lock.clone().map(|lock| Box::new(move || lock.held()) as Box<dyn Fn() -> bool + Send + Sync>);
         // Read on demand in every process (app, extensions, watch): none holds the whole state, each reads again
         // only what another one saved (`Client::catch_up`), and a save over another's state is refused (its word).
-        Shared { store: Arc::new(DbStore::new(db.0.clone(), word, held).read_on_demand()), lock }
+        Shared { store: Arc::new(DbStore::new(db.0.clone(), word, held).read_on_demand()), lock, admitted: false }
+    }
+
+    /// After a registration: one store for the client and for `catch_up`. Without a lock the client comes back with one
+    /// of its own: each of its saves then looked like another process's here, the state was read again before every
+    /// step, and what was still to be acknowledged at the hub was forgotten with it: the hub sent it again at once,
+    /// without end.
+    fn keep(&self, client: &mut Client, db: &StateDb, key: [u8; 32]) -> Result<(), YoError> {
+        self.store.took(db.0.word()?);
+        client.keep_in(self.store.clone(), key);
+        Ok(())
+    }
+}
+
+impl YoClient {
+    /// This account's registration saved and not answered yet (a lost answer, a kill): finished as it is. A new device
+    /// would replace the one the hub may have taken already, and what came for it since. None: none waits.
+    fn resumed(
+        http: &Arc<dyn yo_core::Transport>,
+        db: &Arc<StateDb>,
+        key: &[u8; 32],
+        lock: &Option<Arc<dyn StateLock>>,
+        turn: &mut Option<Turn<'_>>,
+        secret: [u8; 32],
+    ) -> Result<Option<Arc<Self>>, YoError> {
+        let Ok((Loaded::Newer { word, state, records }, backing)) = db.0.load_backed(key) else { return Ok(None) };
+        let admitted = state.admit_hash.is_some();
+        let (mut client, _) = Client::from_backed_snapshot(http.clone(), *state, records, backing)?;
+        vault::set_up(&mut client);
+        if !client.is_registering() || client.account_secret() != secret {
+            return Ok(None);
+        }
+        let shared = Shared { admitted, ..Shared::new(db, Some(word), lock.clone()) };
+        if let Some(turn) = turn {
+            turn.store = Some(shared.store.clone());
+        }
+        client.persist_to(shared.store.clone(), *key)?;
+        client.finish_registration().map_err(|e| db.answered(key, http, e))?;
+        drop(turn.take());
+        Ok(Some(Self::on(client, shared)))
     }
 }
 
 /// The turn for a step that writes from the start (opening, registering), before its store is known.
+#[track_caller]
 fn first_turn(lock: &Option<Arc<dyn StateLock>>) -> Result<Option<Turn<'_>>, YoError> {
-    lock.as_deref().map(|lock| Turn::take(lock, None)).transpose()
+    let turn = lock.as_deref().map(|lock| Turn::take(lock, None)).transpose()?;
+    if let Some(turn) = &turn {
+        turn.lock.doing(place(Location::caller()));
+    }
+    Ok(turn)
 }
 
 /// The hub the app talks to (`use_hub`): over Oblivious HTTP to its pinned key (spec 4.1) unless direct.
@@ -337,6 +554,43 @@ fn relay_of(url: &str) -> Arc<yo_core::relay::Relay> {
     }
 }
 
+/// The node the app's wrapped requests go to now, for Settings › Status: its place if its name tells one (an airport's
+/// code: `hub-fra-2` is in Frankfurt), else the name.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum YoNode {
+    Frankfurt,
+    Tokyo,
+    Chicago,
+    Named { name: String },
+}
+
+impl YoNode {
+    /// Of a relay host, `<node>.<domain>`.
+    fn of(host: &str) -> YoNode {
+        let name = host.split('.').next().unwrap_or(host);
+        name.split('-')
+            .find_map(|part| match part {
+                "fra" => Some(YoNode::Frankfurt),
+                "nrt" => Some(YoNode::Tokyo),
+                "ord" => Some(YoNode::Chicago),
+                _ => None,
+            })
+            .unwrap_or_else(|| YoNode::Named { name: name.to_owned() })
+    }
+}
+
+/// The node requests go to now; none: the shared host (no node named yet, the named one rests after a failure, or
+/// requests go direct). Read from what the process knows: it sends nothing.
+#[uniffi::export]
+pub fn connected_node() -> Option<YoNode> {
+    let hub = HUB.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let Some((url, false)) = hub else { return None };
+    if yo_core::ohttp::pinned(&url).is_empty() {
+        return None;
+    }
+    relay_of(&url).current(std::time::Instant::now()).map(|host| YoNode::of(&host))
+}
+
 /// The app's transport as the core's: wrapped in Oblivious HTTP for a pinned hub (`use_hub`), else direct. Only the
 /// wrapped requests' lines (OHTTP posts, ticket transfers) go to the nearest node's relay host once the hub named one;
 /// a direct transport never does.
@@ -369,6 +623,39 @@ const OHTTP_PATH: &str = "/v1/ohttp";
 std::thread_local! {
     /// The request `Wrapped` is sending on this thread, for its line's hint.
     static INNER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// What the last device list answered on this thread said of the account's backup (`HEADER_BACKUP`).
+    static BACKUP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Whether the answer the app is being told of on this thread is the hub's "later" (`opened_later`).
+    static LATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Asked within `HttpTransport::opened`: whether that answer is the hub's "later" (`503` with `Retry-After`: an election,
+/// another node out of reach), after which the core tries again. A `503` without it is a hub that stopped.
+#[uniffi::export]
+pub fn opened_later() -> bool {
+    LATER.get()
+}
+
+/// The hub's own answer, for the app as a direct one (426: this build is too old).
+fn tell_opened(app: &dyn HttpTransport, method: &str, path: &str, status: u16, headers: &[(String, String)]) {
+    LATER.set(status == 503 && headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("retry-after")));
+    app.opened(method.to_owned(), path.to_owned(), status);
+    LATER.set(false);
+}
+
+/// On the answer to `GET /v1/devices`: `1` the account has a backup at the hub (a recovery key's or a passkey's way
+/// back), `0` it has none. A hub that does not say sends none.
+const HEADER_BACKUP: &str = "yo-backup";
+
+fn note_backup(method: &str, path: &str, headers: &[(String, String)]) {
+    if method == "GET" && path == "/v1/devices" {
+        let said = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(HEADER_BACKUP));
+        BACKUP.set(said.and_then(|(_, value)| match value.as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        }));
+    }
 }
 
 struct Wrapped {
@@ -401,9 +688,9 @@ impl yo_core::Transport for Wrapped {
         INNER.with(|inner| *inner.borrow_mut() = format!("{method} {path}"));
         let answer = yo_core::Transport::request_headers(&self.ohttp, method, path, headers, body);
         INNER.with(|inner| inner.borrow_mut().clear());
-        // The hub's own answer, for the app as a direct one (426: this build is too old).
-        if let Ok((response, _)) = &answer {
-            self.app.opened(method.to_owned(), path.to_owned(), response.status);
+        if let Ok((response, headers)) = &answer {
+            note_backup(method, path, headers);
+            tell_opened(self.app.as_ref(), method, path, response.status, headers);
         }
         answer
     }
@@ -468,10 +755,11 @@ impl yo_core::Transport for Http {
         let result = self.0.request(method.to_owned(), path.to_owned(), headers, body.to_vec());
         match result.error {
             Some(error) => Err(error),
-            None => Ok((
-                yo_core::Response { status: result.status, body: result.body },
-                result.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-            )),
+            None => {
+                let headers: Vec<_> = result.headers.into_iter().map(|h| (h.name, h.value)).collect();
+                note_backup(method, path, &headers);
+                Ok((yo_core::Response { status: result.status, body: result.body }, headers))
+            }
         }
     }
 }
@@ -531,6 +819,24 @@ pub struct CreatedGroup {
     pub events: Vec<YoEvent>,
 }
 
+/// How a group is left (`YoClient::leaving_group`).
+#[derive(uniffi::Enum)]
+pub enum GroupLeaving {
+    /// Someone else is in it: they are told first (the "left" picture), then `leave_group`.
+    Others,
+    /// Nobody else is in it: `leave_group` at once, and the group ends.
+    Alone,
+    /// This account is not in it any more (left on another device, removed): nothing to do.
+    Gone,
+}
+
+/// The answer of `YoClient::leaving_group`, and what the inbox brought on the way.
+#[derive(uniffi::Record)]
+pub struct LeavingGroup {
+    pub how: GroupLeaving,
+    pub events: Vec<YoEvent>,
+}
+
 /// Seals a photo or video (at most 10 MiB) under a key of its own, with a new id. No client: call it anywhere.
 #[uniffi::export]
 pub fn seal_media(plain: Vec<u8>, width: u16, height: u16) -> Result<SealedMedia, YoError> {
@@ -545,6 +851,21 @@ pub fn retry_later(error: &YoError) -> bool {
         YoError::Network { .. } | YoError::Save { .. } | YoError::Clock => true,
         YoError::Refused { status } => yo_core::retryable(&yo_core::Error::Refused(*status)),
         _ => false,
+    }
+}
+
+/// Whether a Yo the core did not take, which the app keeps with its number (`YoUndelivered::send_numbered`), goes by
+/// itself later: no connection, the hub busy or its limit, the state another process's for a moment or the turn on it
+/// over, this phone's clock or full storage. `Closed`: with the client the app opens next. Any other: its bar asks.
+#[uniffi::export]
+pub fn yo_goes_later(error: &YoError) -> bool {
+    match error {
+        YoError::Closed => true,
+        YoError::Save { message } => {
+            matches!(message.as_str(), "Busy" | yo_core::statedb::TURN_ENDED)
+                || matches!(product::product_problem_of(error), yo_ui::Problem::StorageFull)
+        }
+        _ => product::product_wait_of(error).is_none() && product::product_media_wait_of(error).is_some(),
     }
 }
 
@@ -670,6 +991,14 @@ pub enum YoEvent {
         sent_at_ms: u64,
         kind: MessageKind,
     },
+    /// What the user sent to `user` (to one member of `group`) waited until its end and goes no more: `YoUndelivered`
+    /// keeps it for the bar. No push, sound or banner, and nothing is said of why. A group's is not shown.
+    NotSent {
+        user: String,
+        group: Option<String>,
+        sent_at_ms: u64,
+        kind: MessageKind,
+    },
 }
 
 impl From<Event> for YoEvent {
@@ -687,6 +1016,9 @@ impl From<Event> for YoEvent {
             // Yo's one app field is its services' connections (`s`).
             Event::AppChanged { user, .. } => YoEvent::ConnectionChanged { user },
             Event::Sent { user, sent_at_ms, content } => YoEvent::Sent { user, sent_at_ms, kind: content.into() },
+            Event::NotSent { user, group, sent_at_ms, content } => {
+                YoEvent::NotSent { user, group, sent_at_ms, kind: content.into() }
+            }
         }
     }
 }
@@ -755,7 +1087,6 @@ pub struct SecurityStatus {
     pub pq_sessions: u32,
     pub contacts: u32,
     pub verified: u32,
-    pub hub_signed: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -773,6 +1104,8 @@ pub struct FriendInfo {
     pub name: Option<String>,
     pub color: Option<u8>,
     pub blocked: bool,
+    /// A service ("/" before its name), as any device of the account found.
+    pub bot: bool,
 }
 
 /// Who a name is (`YoClient::whois`).
@@ -783,6 +1116,18 @@ pub struct YoWhois {
     pub username: Option<String>,
     /// The account declares itself a bot.
     pub bot: bool,
+}
+
+/// A device for `device_joined`: its number is given again to another one, which registered at another time.
+fn device_id(device: &YoDevice) -> (u8, u64) {
+    (device.number, device.created_at_ms)
+}
+
+/// `contacts` with the services another device of the account found (`Bots`).
+fn services_marked(client: &Client, mut contacts: Vec<ContactInfo>) -> Vec<ContactInfo> {
+    let services = client.services();
+    contacts.iter_mut().for_each(|contact| contact.bot |= services.contains_key(&contact.user));
+    contacts
 }
 
 fn events(result: yo_core::Result<Vec<Event>>) -> Result<Vec<YoEvent>, YoError> {
@@ -866,17 +1211,28 @@ pub enum YoPasskeyDoor {
     Keep { record: YoBackup },
 }
 
+fn backup_record(sealed: &[u8], recovery_key: &str, passkey: &YoPasskeyDoor) -> Result<yo_core::Backup, YoError> {
+    let code = self::recovery_key(recovery_key)?;
+    let kept: yo_core::Backup;
+    let (k, door) = match passkey {
+        YoPasskeyDoor::None => (yo_core::backup::new_k(), PasskeyDoor::None),
+        YoPasskeyDoor::New { prf } => (yo_core::backup::new_k(), PasskeyDoor::New(prf)),
+        YoPasskeyDoor::Keep { record } => {
+            kept = record.clone().into();
+            let opened = yo_core::backup::open(kept.clone(), &Door::Code(&code)).ok_or(YoError::State)?;
+            (opened.k.clone(), PasskeyDoor::Keep(&kept))
+        }
+    };
+    Ok(yo_core::backup::make(&k, sealed, &code, door)?)
+}
+
 /// Fetches and opens the backup record a door opens, by user id when given, else by the recovery key's locator.
-/// `hub_keys`: the hub's pinned keys (as `YoClient::set_hub_keys`); with any, only an answer the hub signed for this
-/// request is taken (spec 4.1), none: as before.
 #[uniffi::export]
 pub fn open_backup(
     transport: Arc<dyn HttpTransport>,
     user_id: Option<Vec<u8>>,
     door: YoDoor,
-    hub_keys: Vec<Vec<u8>>,
 ) -> Result<Option<YoOpenedBackup>, YoError> {
-    let hub_keys = keys_of(hub_keys)?;
     let code;
     let door = match &door {
         YoDoor::Passkey { prf } => Door::Passkey(prf),
@@ -885,7 +1241,7 @@ pub fn open_backup(
             Door::Code(&code)
         }
     };
-    let opened = Client::open_backup(&*wire(transport), user_id.as_deref(), &door, &hub_keys)?;
+    let opened = Client::open_backup(&*wire(transport), user_id.as_deref(), &door)?;
     Ok(opened.map(|o| YoOpenedBackup { k: o.k.to_vec(), sealed: o.plain, record: o.record.into() }))
 }
 
@@ -926,6 +1282,13 @@ fn push_off_retried(error: &YoError) -> bool {
         YoError::Refused { status } => *status == 408 || *status == 429 || *status >= 500,
         _ => false,
     }
+}
+
+/// The most members the hub's groups may have (`group_size` in `/.well-known/yo-hub`, asked direct: OHTTP carries only
+/// `/v1/`), for `YoClient::set_group_size`. A hub that names none: 20.
+#[uniffi::export]
+pub fn hub_group_size(transport: Arc<dyn HttpTransport>) -> Result<u32, YoError> {
+    Ok(Client::hub_group_size(&Http(transport))? as u32)
 }
 
 /// Whether a username (NFC) is free, also in other spellings and look-alikes. `Refused` 400: no username; 429:
@@ -1107,7 +1470,8 @@ fn wall_ms() -> u64 {
 }
 
 /// The sign-up name field: one per welcome screen, made when it shows so the device check is usually back
-/// before the name is typed. Blocking calls (`start_device_check`, `check`) go off the main thread.
+/// before the name is typed. Blocking calls (`start_device_check`, `check`) go off the main thread. A screen that starts
+/// its tasks anew makes a new field: each check runs once.
 #[derive(uniffi::Object)]
 pub struct YoNameField {
     transport: Arc<dyn HttpTransport>,
@@ -1139,7 +1503,8 @@ impl YoNameField {
         challenge
     }
 
-    /// The platform's attestation over the challenge (1 App Attest, 2 Play Integrity); `None` for any failure.
+    /// The platform's attestation over the challenge (1 App Attest, 2 Play Integrity); `None` for any failure. One that
+    /// comes after `DEVICE_TIMEOUT_MS` still counts (`check_again`).
     pub fn device_done(&self, platform: u8, payload: Option<Vec<u8>>) {
         let challenge = self.challenge.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let attested = match (payload, challenge) {
@@ -1162,32 +1527,52 @@ impl YoNameField {
     }
 
     /// Runs check `seq` at the hub, waiting for the device check (at most `DEVICE_TIMEOUT_MS`); a newer text
-    /// drops it. Returns the state after.
-    pub fn check(&self, seq: u64) -> YoNameState {
+    /// drops it. Too short without an attestation that came while the hub was asked: asked once more with it, and a
+    /// waiting Sign Up goes by that answer. Returns the state after.
+    pub fn check(&self, mut seq: u64) -> YoNameState {
         let mut field = self.lock();
-        let query = loop {
-            if field.seq() != seq {
-                return Self::state_of(&field, None);
+        loop {
+            let query = loop {
+                if field.seq() != seq {
+                    return Self::state_of(&field, None);
+                }
+                if let Some(q) = field.tick(wall_ms()).or_else(|| field.due_query()) {
+                    break q;
+                }
+                if field.view().phase != yo_core::name_field::Phase::Checking {
+                    return Self::state_of(&field, None);
+                }
+                field = self
+                    .changed
+                    .wait_timeout(field, std::time::Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            };
+            drop(field);
+            let answer =
+                Client::username_check(&*wire(self.transport.clone()), &query.text, query.challenge.as_deref())
+                    .map(|c| (c.status, c.name_min))
+                    .map_err(drop);
+            field = self.lock();
+            if field.seq() != query.seq {
+                return Self::state_of(&field, None); // a newer text's: its own check, and the app's to ask again
             }
-            if let Some(q) = field.tick(wall_ms()).or_else(|| field.due_query()) {
-                break q;
+            let decided = field.answered(query.seq, answer);
+            match field.check_again() {
+                Some(again) => seq = again.seq,
+                None => return Self::state_of(&field, decided.map(sign_up_of)),
             }
-            if field.view().phase != yo_core::name_field::Phase::Checking {
-                return Self::state_of(&field, None);
+            if decided.is_some() {
+                field.sign_up(); // it waits on
             }
-            field = self
-                .changed
-                .wait_timeout(field, std::time::Duration::from_millis(100))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        };
-        drop(field);
-        let answer = Client::username_check(&*wire(self.transport.clone()), &query.text, query.challenge.as_deref())
-            .map(|c| (c.status, c.name_min))
-            .map_err(drop);
-        let mut field = self.lock();
-        let decided = field.answered(query.seq, answer).map(sign_up_of);
-        Self::state_of(&field, decided)
+        }
+    }
+
+    /// The name shown is too short, and the device check has said since that the device is genuine, after its time: the
+    /// check to run for it once more (`check`); the state is then `Checking`. The app asks when the device check is
+    /// done and after every check it has shown. `None`: nothing to check.
+    pub fn check_again(&self) -> Option<u64> {
+        self.lock().check_again().map(|query| query.seq)
     }
 
     /// Sign Up tapped: `Wait` while checking, then `check`'s `decided` says.
@@ -1231,6 +1616,15 @@ impl YoNameField {
     }
 }
 
+/// `wire` for help: inside OHTTP or not at all. Before the hub is named (`use_hub`) it would go direct; then it is no
+/// answer instead, and the app keeps what it was sending.
+fn help_wire(transport: Arc<dyn HttpTransport>) -> Result<Arc<dyn yo_core::Transport>, YoError> {
+    if HUB.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
+        return Err(YoError::Network { message: "no hub named".into() });
+    }
+    Ok(wire(transport))
+}
+
 /// A message to the Yo team by the install id. `Refused` 429: the day's are used up, or the thread is full.
 #[uniffi::export]
 pub fn help_send(
@@ -1239,13 +1633,13 @@ pub fn help_send(
     text: String,
     app_version: String,
 ) -> Result<(), YoError> {
-    Ok(yo_core::help::send_message(&*wire(transport), &install, &text, &app_version)?)
+    Ok(yo_core::help::send_message(&*help_wire(transport)?, &install, &text, &app_version)?)
 }
 
 /// The install's thread with the Yo team (empty before its first message).
 #[uniffi::export]
 pub fn help_thread(transport: Arc<dyn HttpTransport>, install: String) -> Result<SupportThread, YoError> {
-    let thread = yo_core::help::thread(&*wire(transport), &install)?;
+    let thread = yo_core::help::thread(&*help_wire(transport)?, &install)?;
     let messages = thread.messages.into_iter().map(|m| SupportMessage {
         id: m.id,
         from_team: m.from_team == 1,
@@ -1259,11 +1653,12 @@ pub fn help_thread(transport: Arc<dyn HttpTransport>, install: String) -> Result
 /// The team's answers read, through the id shown last.
 #[uniffi::export]
 pub fn help_read(transport: Arc<dyn HttpTransport>, install: String, through: u64) -> Result<(), YoError> {
-    Ok(yo_core::help::read(&*wire(transport), &install, through)?)
+    Ok(yo_core::help::read(&*help_wire(transport)?, &install, through)?)
 }
 
 /// A crash (`crash` true) or error report, the JSON the app made, by the install id: the hub's status (204 taken,
-/// 4xx never taken, 429 and 5xx later again). Err: no answer.
+/// 4xx never taken, 426, 429 and 5xx later again). Err: no answer, also while OHTTP does not work (a report about just
+/// that waits with the others): kept and sent later, never direct.
 #[uniffi::export]
 pub fn help_diagnostic(
     transport: Arc<dyn HttpTransport>,
@@ -1272,7 +1667,7 @@ pub fn help_diagnostic(
     report: String,
 ) -> Result<u16, YoError> {
     let kind = if crash { yo_core::help::Diagnostic::Crash } else { yo_core::help::Diagnostic::Error };
-    Ok(yo_core::help::send_diagnostic(&*wire(transport), &install, kind, report.as_bytes())?)
+    Ok(yo_core::help::send_diagnostic(&*help_wire(transport)?, &install, kind, report.as_bytes())?)
 }
 
 /// What may be typed as a username (spec 2.2), so the app's field can never disagree with the hub.
@@ -1296,31 +1691,135 @@ pub fn username_skeleton(name: String) -> String {
 #[derive(uniffi::Object)]
 pub struct YoClient {
     client: Mutex<Client>,
+    /// What the main thread asks: `client` is held as long as a step's request takes.
+    device: Mutex<Device>,
     /// For fetching media without the client's lock, so a fetch never waits behind a network call.
     transport: Arc<dyn yo_core::Transport>,
+    /// Who took `client` last: what a step waits for.
+    taken_by: Mutex<&'static Location<'static>>,
     /// Each step takes in what another process wrote first.
     shared: Shared,
     /// The state went away under this client (`client`).
     closed: AtomicBool,
     probe: Mutex<()>,
+    /// The long polls' (`sync`).
+    brake: yo_core::brake::Brake,
+    /// The account's devices the person knows of, once one was asked for (`device_joined`): number, registered.
+    devices: Mutex<Option<HashSet<(u8, u64)>>>,
+    /// Handed out by a step whose call failed then (`failed_after`).
+    not_handed: Mutex<Vec<Event>>,
+}
+
+/// Whose device the client is, as its last step left it.
+struct Device {
+    user: String,
+    name: Option<String>,
+    key: [u8; 32],
+    inactive: bool,
+}
+
+impl Device {
+    fn of(client: &Client) -> Self {
+        Device {
+            user: client.user_id().to_owned(),
+            name: client.username().map(str::to_owned),
+            key: client.device_key(),
+            inactive: client.removed_as_inactive(),
+        }
+    }
+
+    fn is_of(&self, client: &Client) -> bool {
+        self.user == client.user_id()
+            && self.name.as_deref() == client.username()
+            && self.key == client.device_key()
+            && self.inactive == client.removed_as_inactive()
+    }
+}
+
+/// The client's mutex taken; let go, `YoClient::device` is what the step left.
+struct Held<'a> {
+    client: MutexGuard<'a, Client>,
+    device: &'a Mutex<Device>,
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.client
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Client {
+        &mut self.client
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
+        if !device.is_of(&self.client) {
+            *device = Device::of(&self.client);
+        }
+    }
 }
 
 impl YoClient {
     fn on(mut client: Client, shared: Shared) -> Arc<Self> {
-        vault::pin_vault(&mut client);
+        vault::set_up(&mut client);
         Arc::new(YoClient {
+            device: Mutex::new(Device::of(&client)),
             transport: client.transport(),
             client: Mutex::new(client),
+            taken_by: Mutex::new(Location::caller()),
             shared,
             closed: AtomicBool::new(false),
             probe: Mutex::new(()),
+            brake: Default::default(),
+            devices: Mutex::new(None),
+            not_handed: Mutex::default(),
         })
+    }
+
+    fn known_devices(&self) -> MutexGuard<'_, Option<HashSet<(u8, u64)>>> {
+        self.devices.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The client unless closed; with `catch_up`, on the database's current state. A client whose state is gone or
     /// another account's is closed: it stops saving and every step fails with `Closed`.
-    fn client(&self, catch_up: bool) -> Result<MutexGuard<'_, Client>, YoError> {
-        let mut client = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+    #[track_caller]
+    fn client(&self, catch_up: bool) -> Result<Held<'_>, YoError> {
+        self.client_telling(catch_up, |_| ())
+    }
+
+    /// The client's mutex, noting who has it; behind another step, `doing` is told which.
+    #[track_caller]
+    fn taken(&self, doing: impl Fn(&str)) -> Held<'_> {
+        let by = || self.taken_by.lock().unwrap_or_else(PoisonError::into_inner);
+        let client = match self.client.try_lock() {
+            Ok(client) => client,
+            Err(TryLockError::Poisoned(client)) => client.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let other = place(*by());
+                doing(&format!(" waits for {other}"));
+                self.client.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+        };
+        *by() = Location::caller();
+        Held { client, device: &self.device }
+    }
+
+    /// Never waits for a step: for the main thread, also of a closed client.
+    fn device(&self) -> MutexGuard<'_, Device> {
+        self.device.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `client`, saying what it is at.
+    #[track_caller]
+    fn client_telling(&self, catch_up: bool, doing: impl Fn(&str)) -> Result<Held<'_>, YoError> {
+        let mut client = self.taken(&doing);
+        doing(" reads the state");
         if self.closed.load(Ordering::Relaxed) {
             return Err(YoError::Closed);
         }
@@ -1339,13 +1838,84 @@ impl YoClient {
     }
 
     /// One step that may write. The turn comes before the client's mutex, so local readers run while the writer waits.
+    #[track_caller]
     fn with<T>(&self, f: impl FnOnce(&mut Client) -> T) -> Result<T, YoError> {
+        let at = Location::caller();
         if self.closed.load(Ordering::Relaxed) {
             return Err(YoError::Closed);
         }
         let shared = &self.shared;
         let _turn = shared.lock.as_deref().map(|lock| Turn::take(lock, Some(shared.store.clone()))).transpose()?;
-        Ok(f(&mut *self.client(true)?))
+        let doing = |what: &str| {
+            if let Some(lock) = shared.lock.as_deref() {
+                lock.doing(place(at) + what);
+            }
+        };
+        let mut client = self.client_telling(true, doing)?;
+        doing("");
+        Ok(f(&mut client))
+    }
+
+    /// `send`, its Yo saved with `number` (`YoUndelivered::send_numbered`).
+    fn send_as(&self, target: SendTarget, kind: MessageKind, number: Option<&str>) -> Result<Vec<YoEvent>, YoError> {
+        self.brake.pass();
+        let content = Content::try_from(kind)?;
+        let target = target.into();
+        let sending = Sending { number, ..Sending::new(self, &target, false) };
+        sending.answer(shared::send(&sending, &target, content))
+    }
+
+    /// `send_once` from where it was taken or not. None: another has it.
+    fn send_begun(
+        &self,
+        begun: Once,
+        target: &shared::Target,
+        content: &Content,
+        once: &Arc<dyn OneSend>,
+    ) -> Result<Option<Vec<YoEvent>>, YoError> {
+        let sent = match begun {
+            Once::NotOurs => return Ok(None),
+            Once::Queued(deliveries) => {
+                let sending = Sending::new(self, target, true);
+                let sent = shared::deliver(&sending, deliveries);
+                sending.answer(sent)
+            }
+            // Not to be sent in steps: the core's own way in one, taken all through it. Then queued where the outbox has
+            // or had it, put back only where nothing of it was saved:
+            // - `Ok`: saved, whatever came after. `Outdated`: comes only after the save, it waits for their update.
+            // - What may go later (`retry_later`): once it is saved the core keeps this to itself (`Ok`, sent again from the
+            //   outbox), so it came before. `GroupEmpty`: found before anything is made.
+            // - `Unconfirmed` comes before the save or after it: the outbox says which.
+            // - Any other comes before the save and after it alike (`NotOnYo`: no such account, or the hub refusing the
+            //   delivery): left taken, told, never sent again.
+            Once::NoSession => {
+                let sent = self.with(|c| {
+                    once.take().then(|| {
+                        let before = waits_for(c, target);
+                        let sent = match target {
+                            shared::Target::User(user) => c.send(user, content.clone()),
+                            shared::Target::Group(id) => c.send_group(id, content.clone()),
+                        };
+                        match &sent {
+                            Ok(_) | Err(yo_core::Error::Outdated) => once.queued(),
+                            Err(yo_core::Error::Unconfirmed) if waits_for(c, target) > before => {
+                                once.queued();
+                                return Err(YoError::Held);
+                            }
+                            Err(yo_core::Error::GroupEmpty | yo_core::Error::Unconfirmed) => once.put_back(),
+                            Err(e) if yo_core::retry_later(e) => once.put_back(),
+                            Err(_) => {}
+                        }
+                        Ok(sent?)
+                    })
+                })?;
+                match sent {
+                    Some(sent) => events(Ok(sent?)),
+                    None => return Ok(None),
+                }
+            }
+        }?;
+        Ok(Some(sent))
     }
 
     /// The outbox sent without the turn; what does not go now waits for the next round.
@@ -1356,12 +1926,134 @@ impl YoClient {
         }
     }
 
+    /// One look at the inbox, with the work due before it.
+    fn receive_round(&self, wait_s: u64, unsaved: bool) -> Result<Vec<Event>, YoError> {
+        let (wait, deliveries) = self.with(|c| c.sync_begin_shared_no_ack(wait_s))??;
+        // The outbox goes as `deliver` does, without the turn: under it, a slow network kept the notification service
+        // and every other step waiting as long as the envelopes took (past their 10 s, the push showed unread), and a
+        // long turn is one iOS may suspend the app in (0xdead10cc). What does not go now waits for the next sync.
+        // A fetch that does not wait (a push's pass) sends it beside the inbox's request, not before: the receipt for the
+        // last Yo no longer holds up the new one (a round trip, ~150 ms on a phone). A long poll sends it first, so what
+        // it delivered is not held for the poll's seconds.
+        let (mut delivered, response) = if wait_s == 0 {
+            std::thread::scope(|scope| {
+                let delivering = deliveries.map(|deliveries| scope.spawn(|| shared::deliver(self, deliveries)));
+                let response = wait.send();
+                let delivered = delivering.and_then(|delivering| delivering.join().ok()?.ok()).unwrap_or_default();
+                (delivered, response)
+            })
+        } else {
+            let delivered = match deliveries {
+                Some(deliveries) => shared::deliver(self, deliveries).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            (delivered, wait.send())
+        };
+        let end =
+            |c: &mut Client| if unsaved { c.sync_end_unsaved(&wait, response) } else { c.sync_end(&wait, response) };
+        match self.with(end).and_then(|received| Ok(received?)) {
+            Ok(received) => {
+                delivered.extend(received);
+                Ok(delivered)
+            }
+            Err(error) => self.failed_after(delivered, error),
+        }
+    }
+
+    fn sync_with(&self, wait_s: u64, unsaved: bool) -> Result<Vec<Event>, YoError> {
+        if wait_s == 0 {
+            return self.sync_round(wait_s, unsaved);
+        }
+        self.brake.wait();
+        let began = Instant::now();
+        let received = self.sync_round(wait_s, unsaved);
+        // A failure waits as its caller says.
+        if let Ok(events) = &received {
+            self.brake.answered(began, !events.is_empty());
+        }
+        received
+    }
+
+    fn sync_round(&self, wait_s: u64, unsaved: bool) -> Result<Vec<Event>, YoError> {
+        // Before the inbox is asked, or it would hand out the same again.
+        self.acknowledge_inbox()?;
+        let came = self.receive_round(wait_s, unsaved)?;
+        Ok(self.with_kept(came))
+    }
+
+    /// A call that failed after a step of it handed out `events`: that is saved, but the caller gets the error, so it
+    /// tries again or says that a Yo may have come. They go with the next look that comes (`with_kept`).
+    fn failed_after<T>(&self, events: Vec<Event>, error: YoError) -> Result<T, YoError> {
+        self.keep(events);
+        Err(error)
+    }
+
+    /// Events a step handed out that its caller does not get.
+    fn keep(&self, events: Vec<Event>) {
+        self.not_handed().extend(events);
+    }
+
+    /// `came`, after what is kept from before. The state has those as handed out already, so nothing is written for
+    /// them: no save that fails and no turn refused can hide them. One that is not there any more (its contact
+    /// removed, acknowledged since) is over. After a restart they come anyway.
+    fn with_kept(&self, came: Vec<Event>) -> Vec<Event> {
+        let kept = std::mem::take(&mut *self.not_handed());
+        if kept.is_empty() {
+            return came;
+        }
+        let mut all = Vec::new();
+        let read = self.current(|c| {
+            c.acknowledge_only(|handed| {
+                if kept.contains(handed) && !came.contains(handed) {
+                    all.push(handed.clone());
+                }
+                false
+            })
+        });
+        if read.is_err() {
+            self.not_handed().splice(0..0, kept);
+            return came;
+        }
+        all.extend(came);
+        all
+    }
+
+    fn not_handed(&self) -> MutexGuard<'_, Vec<Event>> {
+        self.not_handed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the hub what was received and saved, without the turn: on a slow network that request alone kept the other
+    /// process and every step here waiting. Only ids of a save that stands are named (`ack_begin`), so nothing is
+    /// written; what the hub's answer does not come for stays named and goes again, and what the hub sends again
+    /// meanwhile is known by its bytes. A client whose account was signed out or switched meanwhile (another process
+    /// did) is closed before it tells anything. Whether all was told.
+    fn acknowledge_inbox(&self) -> Result<bool, YoError> {
+        let mut signed_again = false;
+        while let Some(ack) = self.current(|c| c.ack_begin())? {
+            let answer = ack.send();
+            // As the core's other signed requests: a `401` is signed anew once (by the hub's time, if it told it).
+            let refused = matches!(&answer, Ok(response) if response.status == 401);
+            let taken = self.current(|c| c.ack_end(&ack, answer))??;
+            if !taken && !(refused && !std::mem::replace(&mut signed_again, true)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A step in memory only, on the last committed state, without the turn: nothing of it is saved.
+    fn current<T>(&self, f: impl FnOnce(&mut Client) -> T) -> Result<T, YoError> {
+        Ok(f(&mut *self.client(true)?))
+    }
+
     /// A step that only reads the last committed state, without the turn.
+    #[track_caller]
     fn look<T>(&self, f: impl FnOnce(&Client) -> T) -> Result<T, YoError> {
         Ok(f(&*self.client(true)?))
     }
 
     /// `look` for what reads contacts or friends on demand: `State` when a read failed (the answer may be short).
+    #[track_caller]
     fn read_whole<T>(&self, f: impl FnOnce(&Client) -> T) -> Result<T, YoError> {
         self.look(|c| {
             let answer = f(c);
@@ -1370,13 +2062,16 @@ impl YoClient {
     }
 
     /// Process-local settings: neither the turn nor the database.
+    #[track_caller]
     fn configure<T>(&self, f: impl FnOnce(&mut Client) -> T) -> Result<T, YoError> {
         Ok(f(&mut *self.client(false)?))
     }
 
-    /// What never changes once registered (the user id, the account key): also for the main thread.
+    /// What a closed client still says (the account key). It waits for the step under way and its request: not for the
+    /// main thread (`device`).
+    #[track_caller]
     fn read<T>(&self, f: impl FnOnce(&Client) -> T) -> T {
-        f(&self.client.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&self.taken(|_| ()))
     }
 }
 
@@ -1385,6 +2080,7 @@ impl yo_core::shared::Locked for YoClient {
     type Content = Content;
     type Error = YoError;
 
+    #[track_caller]
     fn step<T>(&self, step: impl FnOnce(&mut Client) -> T) -> Result<T, YoError> {
         self.with(step)
     }
@@ -1469,14 +2165,14 @@ impl YoClient {
 
     /// Signed out: the client stops after the step under way and every later step fails with `Closed`.
     pub fn close(&self) {
-        let mut client = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut client = self.taken(|_| ());
         client.stop_persisting();
         self.closed.store(true, Ordering::Relaxed);
     }
 
     /// Opens the state in `db` without the turn. `lock`: the turn writing steps take (none: one process). `guest`: an
     /// extension that leaves received events for the app. Only when opening changes the state does it take the turn and
-    /// open again. `State`: no state, or not with this key.
+    /// open again. `State`: no state, or not with this key. A registration that waited there: `registration`.
     #[uniffi::constructor]
     pub fn open_db(
         transport: Arc<dyn HttpTransport>,
@@ -1493,10 +2189,11 @@ impl YoClient {
             let (Loaded::Newer { word, state, records }, backing) = db.0.load_backed(&key)? else {
                 return Err(YoError::State);
             };
+            let admitted = state.admit_hash.is_some();
             let (mut client, changed) = Client::from_backed_snapshot_as(http.clone(), *state, records, backing, guest)?;
             // Pinned before anything runs: a registration finished here may take its place in the vault.
-            vault::pin_vault(&mut client);
-            Ok((client, changed, Shared::new(&db, Some(word), lock.clone())))
+            vault::set_up(&mut client);
+            Ok((client, changed, Shared { admitted, ..Shared::new(&db, Some(word), lock.clone()) }))
         };
         let (mut client, changed, shared) = open()?;
         if guest && client.is_registering() {
@@ -1512,13 +2209,13 @@ impl YoClient {
             turn.store = Some(shared.store.clone());
         }
         client.persist_to(shared.store.clone(), key)?;
-        client.finish_registration()?;
+        yo_core::registration::finish_at_opening(&mut client, http.as_ref(), &db.0)?;
         drop(turn);
         Ok(Self::on(client, shared))
     }
 
-    /// After `DeviceLimit` (multi-device): finishes the account's registration saved in `db` in place of its device
-    /// `replace`, the owner's choice. `State` when no registration of `account_secret` waits there. Its own
+    /// After `DeviceLimit` (multi-device): finishes the account's registration refused on this `db` (kept in memory) in
+    /// place of its device `replace`, the owner's choice. `State` when none of `account_secret` waits. Its own
     /// constructor: one more argument on `register_username_db` breaks the call on Android (JNA, past 13).
     #[uniffi::constructor]
     pub fn register_replacing_db(
@@ -1531,22 +2228,28 @@ impl YoClient {
     ) -> Result<Arc<Self>, YoError> {
         let key = key_of(state_key)?;
         let secret = key_of(account_secret)?;
+        let http: Arc<dyn yo_core::Transport> = wire(transport);
         let mut turn = first_turn(&lock)?;
+        let aside = db.aside().take_if(|refused| refused.account_secret() == secret);
+        if let Some(mut refused) = aside.filter(|_| matches!(db.0.word(), Ok(None))) {
+            refused.persist_to(Shared::new(&db, None, lock.clone()).store, key)?;
+        }
         let Ok((Loaded::Newer { word, state, records }, backing)) = db.0.load_backed(&key) else {
             return Err(YoError::State);
         };
-        let (mut client, _) = Client::from_backed_snapshot(wire(transport), *state, records, backing)?;
-        vault::pin_vault(&mut client);
+        let admitted = state.admit_hash.is_some();
+        let (mut client, _) = Client::from_backed_snapshot(http.clone(), *state, records, backing)?;
+        vault::set_up(&mut client);
         if !client.is_registering() || client.account_secret() != secret {
             return Err(YoError::State);
         }
-        let shared = Shared::new(&db, Some(word), lock.clone());
+        let shared = Shared { admitted, ..Shared::new(&db, Some(word), lock.clone()) };
         if let Some(turn) = &mut turn {
             turn.store = Some(shared.store.clone());
         }
         client.persist_to(shared.store.clone(), key)?;
         client.replace_on_register(replace)?;
-        client.finish_registration()?;
+        client.finish_registration().map_err(|e| db.answered(&key, &http, e))?;
         drop(turn);
         Ok(Self::on(client, shared))
     }
@@ -1579,21 +2282,9 @@ impl YoClient {
         let push = yo_core::Push { platform: push_platform, token: push_token.into_bytes().into() };
         let mut turn = first_turn(&lock)?;
         let http: Arc<dyn yo_core::Transport> = wire(transport);
-        // This account's registration saved and not answered yet (a lost answer, a kill): finished as it is. A new
-        // device would replace the one the hub may have taken already, and what came for it since.
-        if let (Some(secret), Ok((Loaded::Newer { word, state, records }, backing))) = (account, db.0.load_backed(&key))
-        {
-            let (mut client, _) = Client::from_backed_snapshot(http.clone(), *state, records, backing)?;
-            vault::pin_vault(&mut client);
-            if client.is_registering() && client.account_secret() == secret {
-                let shared = Shared::new(&db, Some(word), lock.clone());
-                if let Some(turn) = &mut turn {
-                    turn.store = Some(shared.store.clone());
-                }
-                client.persist_to(shared.store.clone(), key)?;
-                client.finish_registration()?;
-                drop(turn);
-                return Ok(Self::on(client, shared));
+        if let Some(secret) = account {
+            if let Some(resumed) = Self::resumed(&http, &db, &key, &lock, &mut turn, secret)? {
+                return Ok(resumed);
             }
         }
         let shared = Shared::new(&db, db.0.word()?, lock.clone());
@@ -1601,7 +2292,10 @@ impl YoClient {
             turn.store = Some(shared.store.clone());
         }
         let store = shared.store.clone();
-        let client = Client::register_username_saved(http, store, key, &username, account, legacy, name, push, attest)?;
+        let mut client =
+            Client::register_username_saved(http.clone(), store, key, &username, account, legacy, name, push, attest)
+                .map_err(|e| db.answered(&key, &http, e))?;
+        shared.keep(&mut client, &db, key)?;
         drop(turn);
         Ok(Self::on(client, shared))
     }
@@ -1614,8 +2308,76 @@ impl YoClient {
 
     /// A Yo, with a photo or video or not. Its way to the hub does not hold the client where a session is in place.
     pub fn send(&self, target: SendTarget, kind: MessageKind) -> Result<Vec<YoEvent>, YoError> {
+        self.send_as(target, kind, None)
+    }
+
+    /// `send` for a Yo that another process may send too (`OneSend`): none when this one was not to. The sessions it
+    /// needs are opened before it is taken, so no request of the hub's lies between `take` and `queued`. Past the
+    /// hub's limit (`429`) it is taken without: the core's saved outbox has it and opens them later.
+    pub fn send_once(
+        &self,
+        target: SendTarget,
+        kind: MessageKind,
+        once: Arc<dyn OneSend>,
+    ) -> Result<Option<Vec<YoEvent>>, YoError> {
+        self.brake.pass();
         let content = Content::try_from(kind)?;
-        events(Ok(shared::send(self, &target.into(), content)?))
+        let target = match target.into() {
+            shared::Target::User(to) => shared::Target::User(shared::user_for(self, &to)?),
+            group => group,
+        };
+        let begin = |c: &mut Client| {
+            if !once.take() {
+                return Once::NotOurs;
+            }
+            let begun = match &target {
+                shared::Target::User(user) => c.send_begin(user, content.clone()),
+                shared::Target::Group(id) => c.send_group_begin(id, content.clone()),
+            };
+            match begun {
+                Some(deliveries) => {
+                    once.queued();
+                    Once::Queued(deliveries)
+                }
+                None => {
+                    once.put_back();
+                    Once::NoSession
+                }
+            }
+        };
+        let mut received = Vec::new();
+        let mut begun = self.with(begin)?;
+        if let Once::NoSession = begun {
+            let opened = self.with(|c| match &target {
+                shared::Target::User(user) => c.open_chat(user),
+                shared::Target::Group(id) => c.open_group(id),
+            })?;
+            received = match opened {
+                Err(yo_core::Error::Limited(_) | yo_core::Error::Refused(429)) => Vec::new(),
+                opened => opened?.1,
+            };
+            begun = match self.with(begin) {
+                Ok(begun) => begun,
+                Err(error) => return self.failed_after(received, error),
+            };
+        }
+        let sent = match self.send_begun(begun, &target, &content, &once) {
+            Ok(Some(sent)) => sent,
+            Ok(None) => {
+                self.keep(received);
+                return Ok(None);
+            }
+            Err(error) => return self.failed_after(received, error),
+        };
+        let mut all = events(Ok(received))?;
+        all.extend(sent);
+        Ok(Some(all))
+    }
+
+    /// "Send as Request" (spec 3.3): what waits for `user` (id) goes signed, so the hub learns who writes to them. Only
+    /// after the person chose it: `YoUndelivered::queue_again` first, then this.
+    pub fn send_as_request(&self, user: String) -> Result<Vec<YoEvent>, YoError> {
+        events(self.with(|c| c.send_as_request(&user))?)
     }
 
     /// Uploads a sealed photo or video for its Yo to `target`: the chat or the group's sessions opened first if
@@ -1627,7 +2389,19 @@ impl YoClient {
         ciphertext: Vec<u8>,
     ) -> Result<Vec<YoEvent>, YoError> {
         let media = media.try_into()?;
-        events(Ok(shared::upload(self, &target.into(), &media, &ciphertext)?))
+        // As `shared::upload`, but what opening received needs no save when the upload fails (`failed_after`).
+        let (fetches, received) = self.with(|c| match &target.into() {
+            shared::Target::User(to) => match c.media_fetches(to) {
+                Some(fetches) => Ok((fetches, Vec::new())),
+                None => c.open_chat(to),
+            },
+            shared::Target::Group(id) => c.open_group(id),
+        })??;
+        let uploaded = self.with(|c| c.upload(&media, fetches)).and_then(|upload| Ok(upload?.send(&ciphertext)?));
+        match uploaded {
+            Ok(_) => events(Ok(received)),
+            Err(error) => self.failed_after(received, error),
+        }
     }
 
     /// Whether an extension's last `sync` left Yos at the hub (it takes in up to a hundred a call): `sync` again for
@@ -1653,9 +2427,18 @@ impl YoClient {
     }
 
     /// What waits for `user` (id) waits for them alone: a request past its bucket (spec 3.3: at the hub's time, or at
-    /// once with their yes), a full inbox, no session to be had. The bar says "Waiting to Send", no banner.
+    /// once with their yes), a full inbox, no session to be had. The bar says "Waiting to Send", no banner. A group
+    /// (`group:ID`): whether a Yo to it waits so for any member, its bar says the same.
     pub fn request_held(&self, user: String) -> bool {
-        self.look(|c| c.request_held(&user)).unwrap_or(false)
+        self.look(|c| c.request_held(user.strip_prefix("group:").unwrap_or(&user))).unwrap_or(false)
+    }
+
+    /// After a `send` that succeeded: what it waits for in the outbox (no network, a limit, their key), none once the
+    /// hub has it. The bar, the watch, the widget and Siri then say "Waiting to Send", never "Sent". A group's waits
+    /// while no other member's went. Also when the outbox cannot be read (iOS took the turn back): nobody knows then.
+    pub fn send_waits(&self, target: SendTarget) -> Option<product::ProductWait> {
+        let target = target.into();
+        self.look(|c| all_waits(c, &target)).unwrap_or(true).then(product::product_wait_to_send)
     }
 
     /// Yos received since the app last showed them, by the app or the notification service: the badge.
@@ -1680,7 +2463,7 @@ impl YoClient {
     }
 
     pub fn user_id(&self) -> String {
-        self.read(|c| c.user_id().to_owned())
+        self.device().user.clone()
     }
 
     /// This device's number in its account: the one `own_devices` lists as this device.
@@ -1690,18 +2473,18 @@ impl YoClient {
 
     /// This device's key (64 hex digits), another one at each registration.
     pub fn device_key(&self) -> String {
-        self.read(|c| yo_core::own_device::device_key_hex(&c.device_key()))
+        yo_core::own_device::device_key_hex(&self.device().key)
     }
 
     /// Whether this device is gone (`Replaced`) because the hub removed it as dormant beside another device in use,
     /// not replaced or removed by the account.
     pub fn removed_as_inactive(&self) -> bool {
-        self.read(|c| c.removed_as_inactive())
+        self.device().inactive
     }
 
     /// The username as its owner writes it ("José").
     pub fn username(&self) -> Option<String> {
-        self.read(|c| c.username().map(str::to_owned))
+        self.device().name.clone()
     }
 
     /// The account key's 32-byte secret: what the backup seals, for registering on a new phone.
@@ -1715,37 +2498,40 @@ impl YoClient {
     /// never leaves an old door able to open what is sealed from then on (spec 2.4). A rotation with a passkey asks it
     /// again (`New`).
     pub fn put_backup(&self, sealed: Vec<u8>, recovery_key: String, passkey: YoPasskeyDoor) -> Result<(), YoError> {
-        let code = self::recovery_key(&recovery_key)?;
-        let kept: yo_core::Backup;
-        let (k, door) = match &passkey {
-            YoPasskeyDoor::None => (yo_core::backup::new_k(), PasskeyDoor::None),
-            YoPasskeyDoor::New { prf } => (yo_core::backup::new_k(), PasskeyDoor::New(prf)),
-            YoPasskeyDoor::Keep { record } => {
-                kept = record.clone().into();
-                let opened = yo_core::backup::open(kept.clone(), &Door::Code(&code)).ok_or(YoError::State)?;
-                (opened.k.clone(), PasskeyDoor::Keep(&kept))
-            }
-        };
-        let record = yo_core::backup::make(&k, &sealed, &code, door)?;
+        let record = backup_record(&sealed, &recovery_key, &passkey)?;
         Ok(self.with(|c| c.put_backup(&record))??)
+    }
+
+    /// `put_backup` that replaces none: the hub stores it only while the account has no backup and no vault (one under
+    /// this same key stays as it is: done). `Refused` 409: there is another, made meanwhile; 405: the hub does not know
+    /// the request. Nothing is written then.
+    pub fn put_first_backup(
+        &self,
+        sealed: Vec<u8>,
+        recovery_key: String,
+        passkey: YoPasskeyDoor,
+    ) -> Result<(), YoError> {
+        let record = backup_record(&sealed, &recovery_key, &passkey)?;
+        Ok(self.with(|c| c.put_first_backup(&record))??)
     }
 
     /// What the notification service (or the share extension) received and saved for the app, without the hub.
     pub fn saved_events(&self) -> Result<Vec<YoEvent>, YoError> {
-        events(self.with(|c| c.saved_for_app())?)
+        let saved = self.with(|c| c.saved_for_app())??;
+        events(Ok(self.with_kept(saved)))
     }
 
     /// Waits up to `wait_s` seconds for mail without holding the client and processes it; the hub's ack and the work
     /// after it go first in the next `sync`.
     pub fn sync(&self, wait_s: u64) -> Result<Vec<YoEvent>, YoError> {
-        self.sync_with(wait_s, false)
+        events(Ok(self.sync_with(wait_s, false)?))
     }
 
     /// `sync`, its events handed out before they are saved, so the app shows them first; `save_received` saves them
     /// right after. Nothing is acknowledged at the hub before that save: an app that dies first fetches them again.
     /// Only for an app whose database no other process writes (Android; never with iOS's notification service).
     pub fn sync_unsaved(&self, wait_s: u64) -> Result<Vec<YoEvent>, YoError> {
-        self.sync_with(wait_s, true)
+        events(Ok(self.sync_with(wait_s, true)?))
     }
 
     /// Saves what `sync_unsaved` handed out.
@@ -1753,68 +2539,46 @@ impl YoClient {
         Ok(self.with(|c| c.save_handed())??)
     }
 
-    fn sync_with(&self, wait_s: u64, unsaved: bool) -> Result<Vec<YoEvent>, YoError> {
-        let (wait, deliveries) = self.with(|c| c.sync_begin_shared(wait_s))??;
-        // The outbox goes as `deliver` does, without the turn: under it, a slow network kept the notification service
-        // and every other step waiting as long as the envelopes took (past their 10 s, the push showed unread), and a
-        // long turn is one iOS may suspend the app in (0xdead10cc). What does not go now waits for the next sync.
-        // A fetch that does not wait (a push's pass) sends it beside the inbox's request, not before: the receipt for the
-        // last Yo no longer holds up the new one (a round trip, ~150 ms on a phone). A long poll sends it first, so what
-        // it delivered is not held for the poll's seconds.
-        let (mut delivered, response) = if wait_s == 0 {
-            std::thread::scope(|scope| {
-                let delivering = deliveries.map(|deliveries| scope.spawn(|| shared::deliver(self, deliveries)));
-                let response = wait.send();
-                let delivered = delivering.and_then(|delivering| delivering.join().ok()?.ok()).unwrap_or_default();
-                (delivered, response)
-            })
-        } else {
-            let delivered = match deliveries {
-                Some(deliveries) => shared::deliver(self, deliveries).unwrap_or_default(),
-                None => Vec::new(),
-            };
-            (delivered, wait.send())
-        };
-        let end =
-            |c: &mut Client| if unsaved { c.sync_end_unsaved(&wait, response) } else { c.sync_end(&wait, response) };
-        match self.with(end).and_then(|received| Ok(received?)) {
-            Ok(received) => {
-                delivered.extend(received);
-                events(Ok(delivered))
-            }
-            Err(error) => {
-                // What the delivery handed out is not lost with the inbox: the next call hands it out again.
-                if !delivered.is_empty() {
-                    _ = self.with(|c| c.hand_back(&delivered));
-                }
-                Err(error)
-            }
-        }
+    /// A push came: a long poll held up by the brake goes now, not in a moment.
+    pub fn hurry(&self) {
+        self.brake.pass();
     }
 
     /// Writes a change of the friends, blocks or settings to the hub now, not with the inbox's next answer.
     pub fn write_storage(&self) -> Result<(), YoError> {
-        Ok(self.with(|c| c.write_storage())??)
+        Ok(self.with(|c| c.keep_bots().and_then(|()| c.write_storage()))??)
     }
 
     /// When the app comes to the foreground. The outbox goes before and after as `deliver` does, without the turn: under
     /// it, a slow network kept the notification service waiting past its 10 s (SharedAccess 35, the push shown
     /// unread) and the app's own steps with it.
     pub fn maintenance(&self) -> Result<Vec<YoEvent>, YoError> {
+        self.brake.pass();
+        let mut told = self.acknowledge_inbox()?;
         let mut received = self.deliver_waiting();
-        match self.with(|c| c.maintenance_shared()).and_then(|events| Ok(events?)) {
+        // A delivery may have read the inbox (a friend's new device): told here too, or the core would under the turn.
+        if told {
+            told = match self.acknowledge_inbox() {
+                Ok(told) => told,
+                Err(error) => return self.failed_after(received, error),
+            };
+        }
+        let rest = match told {
+            true => self.with(|c| c.keep_bots().and_then(|()| c.maintenance_shared())).and_then(|events| Ok(events?)),
+            // The core's maintenance would tell the hub again, under the turn. A look at the inbox does not, and what is
+            // due after it comes with the next one: the Yos show all the same.
+            false => self
+                .with(|c| c.keep_bots())
+                .and_then(|kept| kept.map_err(Into::into))
+                .and_then(|()| self.receive_round(0, false)),
+        };
+        match rest {
             Ok(events) => received.extend(events),
-            Err(error) => {
-                // What the delivery handed out is not lost with the rest: the next call hands it out again.
-                if !received.is_empty() {
-                    _ = self.with(|c| c.hand_back(&received));
-                }
-                return Err(error);
-            }
+            Err(error) => return self.failed_after(received, error),
         }
         // What the maintenance queued (receipts, a profile key for contacts).
         received.extend(self.deliver_waiting());
-        events(Ok(received))
+        events(Ok(self.with_kept(received)))
     }
 
     pub fn attest_due(&self, now_ms: u64) -> bool {
@@ -1846,13 +2610,16 @@ impl YoClient {
     }
 
     pub fn contacts(&self) -> Vec<ContactInfo> {
-        self.look(|c| c.contacts()).unwrap_or_default()
+        self.look(|c| services_marked(c, c.contacts())).unwrap_or_default()
     }
 
     /// A page of the contacts (by user, after `after`): the contacts screen asks page by page, read on demand.
     /// `State` when the database could not be read now (the page may be short): shown nothing of, asked again later.
     pub fn contacts_page(&self, after: Option<String>, limit: u32) -> Result<YoContactPage, YoError> {
-        let (contacts, next) = self.read_whole(|c| c.contacts_page(after.as_deref(), limit as usize))?;
+        let (contacts, next) = self.read_whole(|c| {
+            let (contacts, next) = c.contacts_page(after.as_deref(), limit as usize);
+            (services_marked(c, contacts), next)
+        })?;
         Ok(YoContactPage { contacts, next })
     }
 
@@ -1864,7 +2631,7 @@ impl YoClient {
 
     /// One contact (by user id), read on demand; none if not a contact. `State` as `contacts_page`.
     pub fn contact(&self, user: String) -> Result<Option<ContactInfo>, YoError> {
-        self.read_whole(|c| c.contact_info(&user))
+        self.read_whole(|c| c.contact_info(&user).map(|contact| ContactInfo { bot: c.knows_bot(&user), ..contact }))
     }
 
     /// The groups the account's storage holds that this device has not fetched (after a link): fetched when used, or
@@ -1899,12 +2666,6 @@ impl YoClient {
     pub fn status_probe(&self) -> Result<u16, YoError> {
         let probe = self.with(|c| c.status_probe_begin())??;
         Ok(probe.status()?)
-    }
-
-    /// Pins the hub's public keys (spec 4.1): answers handing out keys count only signed by one of them.
-    pub fn set_hub_keys(&self, keys: Vec<Vec<u8>>) -> Result<(), YoError> {
-        let keys = keys_of(keys)?;
-        self.configure(|c| c.set_hub_keys(keys))
     }
 
     /// Pins the sender-certificate trust roots (spec 4.1); without one every delivery goes identified.
@@ -2003,12 +2764,15 @@ impl YoClient {
 
     /// The friends the account's storage keeps (spec 4.3): after a restore, the list to show.
     pub fn friends(&self) -> Vec<FriendInfo> {
-        self.look(|c| c.friends()).unwrap_or_default()
+        self.look(|c| c.with_bots(c.friends())).unwrap_or_default()
     }
 
     /// A page of the friends (by user, after `after`): the list asks page by page. `State` as `contacts_page`.
     pub fn friends_page(&self, after: Option<String>, limit: u32) -> Result<YoFriendPage, YoError> {
-        let (friends, next) = self.read_whole(|c| c.friends_page(after.as_deref(), limit as usize))?;
+        let (friends, next) = self.read_whole(|c| {
+            let (friends, next) = c.friends_page(after.as_deref(), limit as usize);
+            (c.with_bots(friends), next)
+        })?;
         Ok(YoFriendPage { friends, next })
     }
 
@@ -2063,9 +2827,33 @@ impl YoClient {
     }
 
     /// Old device, after the owner's tap (spec 2.5): seals this account to the new device and leaves it at the link.
+    /// The new device is no device of the account yet: it may still be refused (`device_joined`).
     pub fn link_approve(&self, offer: YoLinkOffer) -> Result<(), YoError> {
         let offer = yo_core::link::Offer { id: offer.id, key: key_of(offer.key)?, pq: offer.pq };
-        Ok(self.with(|c| c.link_approve(&offer))??)
+        let before = self.own_devices()?;
+        self.with(|c| c.link_approve(&offer))??;
+        self.known_devices().get_or_insert_with(|| before.iter().map(device_id).collect());
+        Ok(())
+    }
+
+    /// Whether a device joined the account that the person was not told of yet, as the hub lists them now: asked for a
+    /// while after `link_approve`, and once `DeviceAdded` came. True once a device, whichever way finds it first.
+    pub fn device_joined(&self) -> Result<bool, YoError> {
+        let now: Vec<_> = self.own_devices()?.iter().map(device_id).collect();
+        let mut known = self.known_devices();
+        // None approved here since the start: only `DeviceAdded` asks then, and it is right.
+        let before = known.as_ref().map(HashSet::len);
+        let known = known.get_or_insert_default();
+        known.extend(now);
+        Ok(before.is_none_or(|before| known.len() > before))
+    }
+
+    /// Whether the account has a backup at the hub, whichever phone made it. None: the hub does not say, or it has none
+    /// while the account has other devices, one of which may be about to save its key.
+    pub fn has_backup(&self) -> Result<Option<bool>, YoError> {
+        BACKUP.set(None);
+        let devices = self.with(|c| c.own_devices())??;
+        Ok(BACKUP.take().filter(|has| *has || devices.len() == 1))
     }
 
     /// This account's devices as the hub lists them, for the owner to choose one to remove (multi-device).
@@ -2109,7 +2897,24 @@ impl YoClient {
         self.look(|c| c.groups())
     }
 
-    /// Makes a group of this account and `members` (at most 19) and tells them: its id and what the inbox brought.
+    /// The most members a group may have here, this account among them (Oy spec 3.4): 20 until `set_group_size`.
+    pub fn group_size(&self) -> Result<u32, YoError> {
+        self.look(|c| c.group_size() as u32)
+    }
+
+    /// The hub's limit as the app read it (`hub_group_size`), before a group is made or grows.
+    pub fn set_group_size(&self, size: u32) -> Result<(), YoError> {
+        self.with(|c| c.set_group_size(size as usize))
+    }
+
+    /// Whether a group of `members` reaches some only later: more of them than the hub lets a stranger write to at once
+    /// (Oy spec 4.1, 20, then one more about every hour) never answered this account. For the sheet that makes it.
+    pub fn group_waits(&self, members: Vec<String>) -> Result<bool, YoError> {
+        self.look(|c| c.strangers(&members) > yo_core::group_size::NEW_RECIPIENTS)
+    }
+
+    /// Makes a group of this account and `members` (with it at most `group_size`) and tells them: its id and what the
+    /// inbox brought.
     pub fn create_group(&self, name: String, members: Vec<String>) -> Result<CreatedGroup, YoError> {
         let (id, received) = self.with(|c| c.create_group(&name, &members))??;
         Ok(CreatedGroup { id, events: received.into_iter().map(Into::into).collect() })
@@ -2127,6 +2932,32 @@ impl YoClient {
         events(self.with(|c| c.remove_from_group(&group, &users))?)
     }
 
+    /// Whether someone else is in `group`, asked right before leaving it. One that looks empty here is read again
+    /// first (the inbox: whoever joined meanwhile said so to its members); no answer is an error, never "empty". The
+    /// hub decides in the end: it ends a group only as its last member knew it, one someone joined goes on without
+    /// this account.
+    pub fn leaving_group(&self, group: String) -> Result<LeavingGroup, YoError> {
+        let how = || -> Result<GroupLeaving, YoError> {
+            let me = self.user_id();
+            Ok(match self.groups()?.into_iter().find(|g| g.id == group) {
+                Some(g) if g.left => GroupLeaving::Gone,
+                Some(g) if g.members.iter().all(|m| *m == me) => GroupLeaving::Alone,
+                Some(_) => GroupLeaving::Others,
+                None => GroupLeaving::Gone,
+            })
+        };
+        match how()? {
+            GroupLeaving::Alone => {
+                let came = self.sync_with(0, false)?;
+                match how() {
+                    Ok(how) => Ok(LeavingGroup { how, events: events(Ok(came))? }),
+                    Err(error) => self.failed_after(came, error),
+                }
+            }
+            how => Ok(LeavingGroup { how, events: Vec::new() }),
+        }
+    }
+
     pub fn leave_group(&self, group: String) -> Result<Vec<YoEvent>, YoError> {
         events(self.with(|c| c.leave_group(&group))?)
     }
@@ -2137,6 +2968,12 @@ impl YoClient {
     /// For tests: the core client itself, as a step that may write (the turn taken, the state caught up).
     pub fn core_for_tests<T>(&self, f: impl FnOnce(&mut Client) -> T) -> T {
         self.with(f).expect("the client is open")
+    }
+
+    /// For tests: `acknowledge` of all the app got.
+    pub fn acknowledge_all_for_tests(&self) {
+        let kept = self.not_handed().clone();
+        self.core_for_tests(|c| c.acknowledge_only(|handed| !kept.contains(handed)));
     }
 }
 

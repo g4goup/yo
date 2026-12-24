@@ -6,7 +6,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 cat > "$out/YoCore.swift" <<'SWIFT'
 public enum YoError: Error {
-  case Network(message: String), Refused(status: UInt16), NotOnYo, Blocked, GroupEmpty, Outdated, Unconfirmed, Replaced
+  case Network(message: String), Refused(status: UInt16), NotOnYo, Blocked, GroupEmpty, Outdated, Unconfirmed, Held, Replaced
   case Clock, Protocol(message: String), State, Save(message: String), DeviceLimit, Closed
 }
 SWIFT
@@ -26,6 +26,7 @@ enum Hub {
   static let transport = Transport()
 }
 enum ShareBridge { static let group = "app.justyo.diagnostics-test" }
+enum SharedAccess { static let endedKey = "exit.inTurn" }
 struct Transport {
   struct State { var online = true; var refuse = false; var bodies: [Data] = []; var installs: Set<String> = []; var calls = 0 }
   static let state = Mutex(State())
@@ -56,6 +57,60 @@ precondition(Noise.status(502, method: "GET", route: "/v1/inbox", signed: true) 
 precondition(!Noise.status(503, method: "GET", route: "/v1/inbox", signed: true))
 precondition(Noise.status(401, method: "GET", route: "/v1/inbox", signed: true))
 precondition(!Noise.status(401, method: "GET", route: "/v1/inbox", signed: false))
+// Inside OHTTP the same: the first 401 of a phone with a wrong clock carries the hub's time, the core signs again. One
+// left after that comes as the core's error (`Refused/401` below). A request that names nobody has none to expect.
+precondition(!Noise.reported(401, method: "GET", path: "/v1/storage", anonymous: false))
+precondition(!Noise.reported(401, method: "GET", path: "/v1/inbox?wait=0&split=1", anonymous: false))
+precondition(Noise.reported(401, method: "POST", path: "/v1/inbox/abc", anonymous: true))
+precondition(Noise.reported(403, method: "GET", path: "/v1/vault", anonymous: false))
+precondition(Noise.reported(503, method: "GET", path: "/v1/inbox?wait=25", anonymous: false))
+// The mesh's "later" (503 with `Retry-After`: an election, a node just gone): the core tries again. A 503 without it (a
+// hub that stopped) and every other failure stay problems.
+precondition(!Noise.reported(503, method: "GET", path: "/v1/help", anonymous: true, later: true))
+precondition(!Noise.reported(503, method: "PUT", path: "/v1/push", anonymous: false, later: true))
+precondition(Noise.reported(500, method: "PUT", path: "/v1/push", anonymous: false, later: true))
+precondition(!Noise.reported(200, method: "GET", path: "/v1/vault", anonymous: false))
+// A "later" that stays (a node stuck, the mesh without a majority) is a problem: the same request answered so at least
+// three times over five minutes, nothing else in between. An election, or one now and then, is not.
+do {
+  let start = ContinuousClock.now
+  var laters = Laters()
+  func at(_ seconds: Int, _ place: String = "PUT v1/push", later: Bool = true) -> Bool {
+    laters.lasts(place, later: later, now: start + .seconds(seconds))
+  }
+  precondition(!at(0) && !at(5) && !at(10) && !at(299), "an election: over within minutes")
+  precondition(at(300) && at(305), "five minutes on: it stays")
+  precondition(!at(306, "GET v1/inbox"), "another request has its own count")
+  precondition(!at(310, later: false) && !at(311) && !at(400) && !at(610), "answered once: from the start")
+  precondition(at(611))
+  precondition(!at(20_000) && !at(20_400), "hours apart: not one failure, and twice is not enough")
+  precondition(at(20_500))
+}
+// As the transport counts them: a request by its route, whatever it asks for ("?wait=25", "?wait=0" are the inbox's), so
+// an answer to either ends the count.
+do {
+  let start = ContinuousClock.now
+  var laters = Laters()
+  func got(_ seconds: Int, _ path: String, method: String = "GET", later: Bool = true) -> Laters.Counted? {
+    laters.counted(method: method, path: path, later: later, now: start + .seconds(seconds))
+  }
+  let once = got(0, "/v1/inbox?wait=25&split=1")
+  precondition(once?.place == "HubTransport.request GET v1/inbox" && once?.lasts == false)
+  precondition(got(1, "/v1/inbox?wait=0&split=1", later: false) == nil)
+  precondition(got(200, "/v1/inbox?wait=25&split=1")?.lasts == false)
+  precondition(got(400, "/v1/inbox?wait=25&split=1")?.lasts == false, "answered in between")
+  precondition(got(500, "/v1/inbox?wait=0&split=1")?.lasts == true, "one request, however it waits")
+  // A report's own upload counts nowhere: it neither makes the help's other requests last nor ends their count.
+  for second in [0, 200, 400] { precondition(got(second, "/v1/help/error", method: "POST") == nil) }
+  precondition(got(410, "/v1/help/messages", method: "POST")?.lasts == false, "the first of its own")
+  precondition(got(420, "/v1/help/crash", method: "POST", later: false) == nil)
+  precondition(got(500, "/v1/help/messages", method: "POST")?.lasts == false)
+  precondition(got(710, "/v1/help/messages", method: "POST")?.lasts == true)
+}
+precondition(!Noise.reported(500, method: "POST", path: "/v1/help/error", anonymous: true))
+// A report's own upload answered 426 is not reported either: that report would be answered 426 as well, and so on.
+precondition(Noise.ownUpload("/v1/help/error") && Noise.ownUpload("/v1/help/crash"))
+precondition(!Noise.ownUpload("/v1/help/messages") && !Noise.ownUpload("/v1/inbox"))
 precondition(Noise.urlError(domain: NSURLErrorDomain, code: NSURLErrorSecureConnectionFailed, badDates: false))
 precondition(!Noise.urlError(domain: NSURLErrorDomain, code: NSURLErrorSecureConnectionFailed, badDates: false, refused: true))
 precondition(Noise.urlError(domain: NSPOSIXErrorDomain, code: 80, badDates: false) && Noise.urlError(domain: NSURLErrorDomain, code: NSURLErrorCannotParseResponse, badDates: false))
@@ -66,11 +121,19 @@ precondition(!Noise.status(403, method: "POST", route: "/v1/inbox/ack", signed: 
 precondition(!Noise.status(403, method: "GET", route: "/v1/vault", signed: true))
 precondition(!Noise.status(404, method: "GET", route: "/v1/support", signed: true))
 precondition(!Noise.status(500, method: "GET", route: "/v1/inbox", signed: true))
+// Cloudflare's 520 (the origin's answer empty or cut): the edge's, like 502 and 504; the hub logs its own.
+precondition(Noise.status(520, method: "GET", route: "/v1/inbox?wait=0&split=1", signed: true))
+precondition(Noise.status(520, method: "PUT", route: "/v1/blobs/x", signed: false))
 precondition(Noise.urlError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, badDates: false))
 precondition(!Noise.urlError(domain: "other", code: NSURLErrorTimedOut, badDates: true))
 precondition(Noise.fallback("network") && !Noise.fallback("decrypt") && !Noise.fallback("hubStatus/503"))
+precondition(Noise.fallback("hubStatus/520") && !Noise.fallback("hubStatus/500"))
+// The phone's own clock wrong: expected, as on Android; nothing else is.
+precondition(Noise.fallback("clock") && !Noise.fallback("other") && !Noise.fallback("timeout"))
 let defaults = UserDefaults.standard
+InstallID.defaults.set(["1 Yo at lib.rs:7"], forKey: SharedAccess.endedKey)
 Diagnostics.clear()
+precondition(InstallID.defaults.object(forKey: SharedAccess.endedKey) == nil, "the ends in a turn stayed")
 defaults.set(false, forKey: "crashReports.on")
 Diagnostics.recordUnreported(YoError.Network(message: "offline"))
 precondition(CountedErrors.calls.withLock { $0 } == 0)
@@ -104,6 +167,18 @@ precondition(Diagnostics.name(.Save(message: "the turn on the state ended")) == 
 precondition(Diagnostics.name(.Save(message: "an older state")) == "Save/Stale")
 precondition(Diagnostics.name(.Save(message: "Io/PRIVATE_SENTINEL")) == "Save/Io")
 precondition(Diagnostics.name(.Save(message: "PRIVATE_SENTINEL")) == "Save/Other")
+// AVFoundation's unknown error (-11800) wherever it comes from (camera, trimmer, export): with the error beneath it by
+// domain and code, which alone names the cause; never a description. Any other error: its own code alone.
+let beneath = NSError(domain: "NSOSStatusErrorDomain", code: -12746, userInfo: [NSLocalizedDescriptionKey: "PRIVATE_SENTINEL"])
+precondition(Diagnostics.code(of: NSError(domain: "AVFoundationErrorDomain", code: -11800,
+  userInfo: [NSUnderlyingErrorKey: beneath])) == "-11800/NSOSStatusErrorDomain -12746")
+precondition(Diagnostics.code(of: NSError(domain: "AVFoundationErrorDomain", code: -11800,
+  userInfo: [NSUnderlyingErrorKey: NSError(domain: "a|b\nc", code: 1)])) == "-11800/a b c 1")
+precondition(Diagnostics.code(of: NSError(domain: "AVFoundationErrorDomain", code: -11800)) == "-11800")
+precondition(Diagnostics.code(of: NSError(domain: "AVFoundationErrorDomain", code: -11819,
+  userInfo: [NSUnderlyingErrorKey: beneath])) == "-11819")
+precondition(Diagnostics.code(of: NSError(domain: "other", code: -11800, userInfo: [NSUnderlyingErrorKey: beneath])) == "-11800")
+precondition(Diagnostics.code(of: YoError.Replaced) == "Replaced")
 // iOS giving no time for a save is expected, counted; a database failure is a problem.
 let countedBefore = CountedErrors.calls.withLock { $0 }
 Diagnostics.recordUnreported(YoError.Save(message: "Busy"))
@@ -114,6 +189,10 @@ Diagnostics.recordUnreported(outOfGroup)
 precondition(CountedErrors.calls.withLock { $0 } == countedBefore + 3)
 // Replaced elsewhere is expected (signed out and shown), never a report.
 Diagnostics.recordUnreported(YoError.Replaced)
+// The phone's storage full (NSFileWriteOutOfSpaceError, 640): the device's state, counted, never a report.
+let countedFull = CountedErrors.calls.withLock { $0 }
+Diagnostics.recordUnreported(NSError(domain: NSCocoaErrorDomain, code: 640))
+precondition(CountedErrors.calls.withLock { $0 } == countedFull + 1)
 usleep(50_000)
 precondition(Transport.state.withLock { $0.bodies.count } == 14 && Diagnostics.pending("error").isEmpty)
 Transport.state.withLock { $0.online = false }

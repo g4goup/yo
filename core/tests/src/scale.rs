@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use yo_core::{media, Backup, Client, Content, Error, Event, OutboxReason, Push, Response, Store, Transport};
-use yo_tests::{Rng, TestHub};
+use yo_tests::{Inside, Rng, TestHub};
 
 const MIB: u64 = 1024 * 1024;
 const STATE_KEY: [u8; 32] = [7; 32];
@@ -309,7 +309,7 @@ impl Net {
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        let response = request.send().map_err(|e| e.to_string())?;
+        let response = request.inside()?;
         let status = response.status().as_u16();
         Ok(Response { status, body: response.bytes().map_err(|e| e.to_string())?.to_vec() })
     }
@@ -326,16 +326,14 @@ impl Net {
         cut: (usize, Duration),
     ) {
         let (keep, hold) = cut;
+        let outside = [("cf-connecting-ip".to_owned(), ip.to_owned())];
+        let Ok(path) = yo_tests::ticket(&self.base, method, path, headers, body.len(), &outside) else { return };
         let Ok(mut s) = std::net::TcpStream::connect(&self.addr) else { return };
-        let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nhost: {}\r\ncontent-length: {}\r\ncf-connecting-ip: {ip}\r\n",
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nhost: {}\r\ncontent-length: {}\r\ncf-connecting-ip: {ip}\r\n\r\n",
             self.addr,
             body.len()
         );
-        for (name, value) in headers {
-            head.push_str(&format!("{name}: {value}\r\n"));
-        }
-        head.push_str("\r\n");
         let _ = s.write_all(head.as_bytes());
         let _ = s.write_all(&body[..keep.min(body.len())]);
         let _ = s.flush();
@@ -352,6 +350,8 @@ impl Net {
     fn cut_fetch(&self, path: &str, ip: &str) {
         let Ok(mut s) = std::net::TcpStream::connect(&self.addr) else { return };
         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let outside = [("cf-connecting-ip".to_owned(), ip.to_owned())];
+        let Ok(path) = yo_tests::ticket(&self.base, "GET", path, &[], 0, &outside) else { return };
         let head = format!("GET {path} HTTP/1.1\r\nhost: {}\r\ncf-connecting-ip: {ip}\r\n\r\n", self.addr);
         let _ = s.write_all(head.as_bytes());
         let mut buf = vec![0u8; 16 * 1024];
@@ -981,7 +981,7 @@ fn new_proc(w: &World, a: &Acct, seed: u64, saved: Vec<u8>) -> Arc<Proc> {
 fn register(w: &World, name: &str, secret: Option<[u8; 32]>, proc_: &Arc<Proc>) -> Result<Client, Error> {
     for attempt in 0.. {
         match Client::register_username(proc_.clone(), name, secret, None, Push::none()) {
-            Err(Error::Refused(429)) if attempt < 100 => {
+            Err(Error::Refused(429) | Error::Limited(_)) if attempt < 100 => {
                 w.stats.count("register: 429, waiting");
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -1144,6 +1144,7 @@ fn short(error: &Error) -> String {
 fn note_error(w: &World, a: &Acct, what: &str, error: &Error) {
     match error {
         Error::Network(_) => w.stats.count(format!("{what}: network")),
+        Error::Limited(_) => w.stats.count(format!("{what}: 429")),
         Error::Refused(s) if *s == 429 || *s == 507 || *s >= 500 => w.stats.count(format!("{what}: {s}")),
         Error::Refused(401) if a.wrong_clock > 0 => w.stats.count(format!("{what}: 401, clock wrong")),
         Error::Save(_) if a.disk_full > 0 => w.stats.count(format!("{what}: disk full")),
@@ -1398,7 +1399,9 @@ fn say_yes(w: &World, a: &mut Acct, (people, groups): (BTreeSet<String>, BTreeSe
 fn definite<T>(mut f: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
     for _ in 0..60 {
         match f() {
-            Err(Error::Network(_)) | Err(Error::Refused(429)) => std::thread::sleep(Duration::from_millis(300)),
+            Err(Error::Network(_)) | Err(Error::Refused(429) | Error::Limited(_)) => {
+                std::thread::sleep(Duration::from_millis(300))
+            }
             Err(Error::Refused(status)) if status >= 500 && status != 507 => {
                 std::thread::sleep(Duration::from_millis(300))
             }
@@ -1472,7 +1475,7 @@ fn after_send(
                 || a.client.as_ref().is_some_and(|c| c.contacts().iter().any(|k| k.user == to && k.blocked));
             let expected = matches!(error, Error::NoSuchAccount) && (!alive || !w.alive(to))
                 || matches!(error, Error::Blocked) && blocked
-                || matches!(error, Error::Network(_))
+                || matches!(error, Error::Network(_) | Error::Limited(_))
                 || a.proc_.crashed.load(Relaxed);
             if expected {
                 w.stats.count(format!("send: {}", short(&error)));
@@ -2322,7 +2325,7 @@ fn audit(w: &World) -> serde_json::Value {
         let status = reqwest::blocking::Client::new()
             .get(format!("http://{addr}{}", media::blob_path(&id)))
             .header("cf-connecting-ip", "10.200.0.1")
-            .send()
+            .inside()
             .map(|r| r.status().as_u16());
         if status.as_ref().ok() != Some(&404) {
             failed.push(format!("a blob past its time answers {status:?}"));

@@ -1,7 +1,7 @@
 //! Every 1:1 flow end to end through the layer the apps call (`yo::YoClient`, UniFFI), against a hub in-process:
 //! the app's HTTP and its file as callbacks, faults and crashes where the app meets them.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use yo::{HttpResult, HttpTransport, MessageKind, YoClient, YoError, YoEvent};
 use yo_tests::{
@@ -152,6 +152,7 @@ fn describe(events: &[YoEvent]) -> String {
         }
         YoEvent::GroupChanged { group } => format!("group {} changed", &group[..8]),
         YoEvent::Sent { user, kind, .. } => format!("sent {} {}", &user[..8], kind_name(kind)),
+        YoEvent::NotSent { user, kind, .. } => format!("not sent {} {}", &user[..8], kind_name(kind)),
         YoEvent::ConnectionChanged { user } => format!("connection {}", &user[..8]),
         YoEvent::DeviceAdded { user } => format!("device added {}", &user[..8]),
     };
@@ -175,6 +176,13 @@ fn yo_times(events: &[YoEvent], from: &str) -> Vec<u64> {
             _ => None,
         })
         .collect()
+}
+
+/// How many deliveries to a user went signed by the device, naming it to the hub.
+fn signed(http: &Http, to: &str) -> usize {
+    let path = oyip::net::api::deliver_path(&yo_tests::user_id(to));
+    let named = |hs: &[(String, String)]| hs.iter().any(|(n, _)| n == oyip::net::request::HEADER_DEVICE);
+    http.recorded.lock().unwrap().iter().filter(|(_, p, hs, _)| *p == path && named(hs)).count()
 }
 
 /// The envelopes posted to a user's inbox, in order, whether the hub got them or not.
@@ -359,7 +367,7 @@ fn lost_duplicated_and_reordered_envelopes() {
     assert_eq!(yos(&b.drain(), &a.user()), 1);
 }
 
-fn hub_on_file() -> (oy_hub::config::Config, std::path::PathBuf) {
+pub(crate) fn hub_on_file() -> (oy_hub::config::Config, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("yo-flows-{}", random_u64()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut config = oy_hub::config::Config::for_tests();
@@ -450,6 +458,194 @@ fn a_crash_before_or_after_a_save_loses_nothing_and_shows_nothing_twice() {
     assert_eq!(yos(&b.drain(), &a.user()), 1);
 }
 
+/// A process that dies at its `at`-th point: a request about to leave, its answer about to be heard, a write to the
+/// state, the end of a step. What its file held then is what the next start finds.
+struct Life {
+    app: Arc<App>,
+    file: Arc<Disk>,
+    at: usize,
+    points: AtomicUsize,
+}
+
+impl Life {
+    fn over(&self) -> bool {
+        self.points.load(Ordering::SeqCst) > self.at
+    }
+
+    /// One more point. True: dead.
+    fn point(&self) -> bool {
+        if !self.over() && self.points.fetch_add(1, Ordering::SeqCst) == self.at {
+            self.file.freeze();
+        }
+        self.over()
+    }
+}
+
+impl HttpTransport for Life {
+    fn opened(&self, _: String, _: String, _: u16) {}
+
+    fn request(&self, method: String, path: String, headers: Vec<yo::Header>, body: Vec<u8>) -> HttpResult {
+        let dead = || HttpResult { status: 0, body: Vec::new(), error: Some("dead".into()), headers: Vec::new() };
+        if self.point() {
+            return dead();
+        }
+        let answer = self.app.request(method, path, headers, body);
+        if self.point() {
+            return dead();
+        }
+        answer
+    }
+}
+
+impl yo::StateLock for Life {
+    fn doing(&self, _: String) {}
+
+    fn lock(&self) -> Result<(), YoError> {
+        Ok(())
+    }
+
+    fn held(&self) -> bool {
+        self.point();
+        true
+    }
+
+    fn unlock(&self, _: bool) {
+        self.point();
+    }
+}
+
+/// The app's file of what nobody got, always with room.
+struct Room;
+
+impl yo::UndeliveredFile for Room {
+    fn write(&self, _: Vec<u8>) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum To {
+    Friend,
+    /// Nobody written to before: the session is opened on the way.
+    Stranger,
+    Group,
+}
+
+/// `send` runs in a process that dies at each point of it in turn, and at last in one that lives but ends before the app
+/// noted that it went. The next start does it again, as an app's line or a phone's work does: it arrives once.
+fn once_wherever_it_ends(to: To, send: impl Fn(&Arc<YoClient>, yo::SendTarget, usize) -> Result<(), YoError>) {
+    let hub = TestHub::start();
+    let (mut a, mut b) = friends(&hub);
+    let group = (to == To::Group).then(|| {
+        let id = a.create_group("Night".into(), vec![b.user()]).unwrap().id;
+        b.drain();
+        b.accept_group(id.clone()).unwrap();
+        a.drain();
+        b.drain();
+        id
+    });
+    for at in 0.. {
+        assert!(at < 200, "a send has an end");
+        if to == To::Stranger {
+            (a, b) = pair(&hub);
+        }
+        let target = || match &group {
+            Some(id) => yo::SendTarget::Group { id: id.clone() },
+            None => yo::SendTarget::Contact { id: b.user() },
+        };
+        let Phone { client, app, http, file, name } = a;
+        drop(client);
+        let life = Arc::new(Life { app: app.clone(), file: file.clone(), at, points: AtomicUsize::new(0) });
+        let client = YoClient::open_db(life.clone(), file.db(), KEY.to_vec(), false, Some(life.clone())).unwrap();
+        let sent = send(&client, target(), at);
+        let died = life.over();
+        assert!(died || sent.is_ok(), "{to:?}, {at}: {sent:?}");
+        file.freeze();
+        a = Phone { client, app, http, file, name }.restart(&hub);
+        send(&a.client, target(), at).unwrap();
+        a.deliver().unwrap();
+        assert_eq!(a.waiting(), 0);
+        let got = b.drain();
+        let from_a = |e: &&YoEvent| match e {
+            YoEvent::Message { user, .. } | YoEvent::GroupMessage { user, .. } => *user == a.user(),
+            _ => false,
+        };
+        assert_eq!(got.iter().filter(from_a).count(), 1, "{to:?}, ended at {at}");
+        a.drain();
+        if !died {
+            assert!(at > 4, "points on the way");
+            return;
+        }
+    }
+}
+
+fn same(to: &yo::SendTarget) -> yo::SendTarget {
+    match to {
+        yo::SendTarget::Contact { id } => yo::SendTarget::Contact { id: id.clone() },
+        yo::SendTarget::Group { id } => yo::SendTarget::Group { id: id.clone() },
+    }
+}
+
+/// The app's line of photos and videos (MediaQueue.kt, MediaOutbox in Media.swift) sends what it still has after a start
+/// again, whole: its blob's id, saved with the message, tells the core.
+#[test]
+fn a_photo_goes_once_wherever_yo_ends() {
+    for to in [To::Friend, To::Stranger, To::Group] {
+        once_of_the_line(to, |media| MessageKind::Photo { media });
+    }
+}
+
+#[test]
+fn a_video_goes_once_wherever_yo_ends() {
+    once_of_the_line(To::Friend, |media| MessageKind::Video { media, duration_ms: 4_500 });
+}
+
+fn once_of_the_line(to: To, kind: impl Fn(yo::YoMedia) -> MessageKind) {
+    let sealed = Mutex::new((usize::MAX, None));
+    once_wherever_it_ends(to, |client, target, at| {
+        let mut sealed = sealed.lock().unwrap();
+        if sealed.0 != at {
+            *sealed = (at, Some(yo::seal_media(b"HEIC".repeat(500), 8, 8).unwrap()));
+        }
+        let one = sealed.1.as_ref().unwrap();
+        client.upload_media_to(same(&target), one.media.clone(), one.ciphertext.clone())?;
+        client.send(target, kind(one.media.clone())).map(|_| ())
+    });
+}
+
+/// A widget's tap on Android is a work of its own, run anew when Yo ended in it: its number, saved with the Yo, tells the
+/// core.
+#[test]
+fn a_widgets_yo_goes_once_wherever_yo_ends() {
+    for to in [To::Friend, To::Stranger, To::Group] {
+        once_wherever_it_ends(to, |client, target, at| {
+            let kept = yo::YoUndelivered::new(None, client.user_id(), Arc::new(Room), 0);
+            kept.send_numbered(target, MessageKind::Yo, at.to_string(), client.clone()).map(|_| ())
+        });
+    }
+}
+
+/// A full phone: the received Yo cannot be saved, so the hub is never told of it and keeps it, however often it is asked
+/// again; once there is room it is there, once.
+#[test]
+fn a_yo_a_full_phone_could_not_save_stays_at_the_hub() {
+    let hub = TestHub::start();
+    let (a, b) = friends(&hub);
+    a.send_yo(b.user()).unwrap();
+    b.file.full.store(true, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..3 {
+        // Handed out before its save (Android), or not at all.
+        _ = b.sync_unsaved(0);
+        assert!(matches!(b.sync(0), Err(yo::YoError::Save { .. })), "not saved, not received");
+    }
+    b.file.freeze();
+    let b = b.restart(&hub);
+    b.file.full.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(yos(&b.drain(), &a.user()), 1, "still at the hub");
+    let b = b.restart(&hub);
+    assert_eq!(yos(&b.drain(), &a.user()), 0, "once");
+}
+
 /// Shown before it is saved (`sync_unsaved`, Android): nothing is acknowledged at the hub until the save. Died before
 /// any save, the Yo comes again, once; saved, the hub's copy sent again is skipped; saved and acknowledged, never again.
 #[test]
@@ -496,8 +692,7 @@ fn a_new_phone_from_the_words_gets_its_friends_back_and_sessions_form_again() {
     a.put_backup(json.clone().into_bytes(), words.clone(), yo::YoPasskeyDoor::None).unwrap();
     // The new phone: nothing but the words.
     let app = App::new(Http::new(hub.url()));
-    let opened =
-        yo::open_backup(app, None, yo::YoDoor::RecoveryKey { key: words }, vec![]).unwrap().expect("the record");
+    let opened = yo::open_backup(app, None, yo::YoDoor::RecoveryKey { key: words }).unwrap().expect("the record");
     assert_eq!((opened.k.len(), String::from_utf8(opened.sealed).unwrap()), (32, json));
     let a2 = Phone::register(&hub, &a.name, None, Some(a.account_secret()));
     assert_eq!(a2.user(), a.user());
@@ -631,17 +826,23 @@ fn a_blocked_friend_is_not_heard_and_not_written_to() {
     let hub = TestHub::start();
     let (a, b) = friends(&hub);
     b.set_blocked(a.user(), true).unwrap();
+    let before = signed(&a.http, &b.user());
     a.send_yo(b.user()).unwrap();
     assert_eq!(yos(&b.drain(), &a.user()), 0, "not heard");
     assert!(matches!(b.send_yo(a.user()), Err(YoError::Blocked)));
     assert_eq!(yos(&a.drain(), &b.user()), 0);
-    // B's old key refused, A's Yo went again as a request: not heard either.
+    // B's old key refused, A's Yo waits, as nobody told A: never signed instead, not heard either.
     assert_eq!(yos(&b.drain(), &a.user()), 0, "not heard as a request");
     assert!(b.contacts().iter().any(|c| c.user == a.user() && c.blocked));
     assert!(b.friends().iter().any(|f| f.user == a.user() && f.blocked), "kept in the storage");
     b.set_blocked(a.user(), false).unwrap();
+    b.drain();
+    // B's key comes to A again: what waited goes, and what comes after, each once.
+    a.drain();
     a.send_yo(b.user()).unwrap();
-    assert_eq!(yos(&b.drain(), &a.user()), 1, "heard again, only what came after");
+    assert_eq!(yos(&b.drain(), &a.user()), 2, "heard again");
+    assert_eq!(yos(&b.drain(), &a.user()), 0);
+    assert_eq!(signed(&a.http, &b.user()), before, "never signed");
     b.send_yo(a.user()).unwrap();
     assert_eq!(yos(&a.drain(), &b.user()), 1);
 }
@@ -764,15 +965,13 @@ fn later(phone: &Phone, ms: u64) {
 const HOUR: u64 = 3600 * 1000;
 const DAY: u64 = 24 * HOUR;
 
-/// B's device as an app from before sessions has it at the hub: without prekeys. The closure brings them back, as
+/// `user`'s device as an app from before sessions has it at the hub: without prekeys. The closure brings them back, as
 /// the update uploads them.
-fn old_app(config: &oy_hub::config::Config, b: &Phone) -> impl FnOnce() {
+pub(crate) fn old_app(config: &oy_hub::config::Config, user: &str) -> impl FnOnce() {
     let db = rusqlite::Connection::open(&config.db_path).unwrap();
     db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
     let device: Vec<u8> = db
-        .query_row("SELECT id FROM account_device WHERE user_id = ?1", [yo_tests::user_id(&b.user()).to_vec()], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT id FROM account_device WHERE user_id = ?1", [yo_tests::user_id(user).to_vec()], |r| r.get(0))
         .unwrap();
     let rows: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = db
         .prepare("SELECT kind, id, key, signature FROM account_prekey WHERE device_id = ?1")
@@ -800,7 +999,7 @@ fn a_friend_who_must_update_gets_what_waited_once_prekeys_appear() {
     let (config, dir) = hub_on_file();
     let hub = TestHub::start_with(config.clone(), "127.0.0.1:0");
     let (a, b) = pair(&hub);
-    let updated = old_app(&config, &b);
+    let updated = old_app(&config, &b.user());
     assert!(matches!(a.send_yo(b.name.clone()), Err(YoError::Outdated)));
     assert!(matches!(a.send_yo(b.user()), Err(YoError::Outdated)));
     assert!(a.contacts().iter().any(|c| c.user == b.user() && c.outdated));
@@ -917,7 +1116,7 @@ fn a_friend_who_updated_and_writes_first_is_no_longer_outdated() {
     let (config, dir) = hub_on_file();
     let hub = TestHub::start_with(config.clone(), "127.0.0.1:0");
     let (a, b) = pair(&hub);
-    let updated = old_app(&config, &b);
+    let updated = old_app(&config, &b.user());
     assert!(matches!(a.send_yo(b.user()), Err(YoError::Outdated)));
     updated();
     b.send_yo(a.user()).unwrap();

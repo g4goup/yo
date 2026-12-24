@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
@@ -55,39 +56,48 @@ private fun YoDevice.platform() = devicePlatform(app)
     }
 }
 
-/** The ways back into the account (Oy spec 2.6) as the page shows them: each door's state and the nudge. */
-internal class WaysBack(doors: List<YoVaultDoor>, status: YoBackupStatus, passkeys: Boolean = passkeysOffered()) {
+/** Whether this phone's own cloud copy is a way back: once the vault alone opens the account ([enforced]) it holds only a
+ *  door, and one another device renewed since ([ownDoor] false) opens nothing. */
+internal fun ownCopyOpens(backedUp: Boolean, ownDoor: Boolean, enforced: Boolean): Boolean = backedUp && (ownDoor || !enforced)
+
+/** Reads the vault for Settings: the [doors] as the hub has them now, or the copy here where it is not reached, and
+ *  only then the [ways] back (null: not asked for). Read before, they would warn of what another device has set right. */
+internal suspend fun readVault(doors: suspend () -> List<YoVaultDoor>, show: (List<YoVaultDoor>) -> Unit,
+    ways: (suspend () -> WaysBack?)?): WaysBack? {
+    show(try { doors() } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() })
+    return try { ways?.invoke() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+}
+
+/** What Security tells of the ways back into the account (Oy spec 2.6) beside its own switches: another device's cloud
+ *  copy and the nudge. [devices]: the account's; null: not known (offline), and none is said to be the only one. */
+internal class WaysBack(doors: List<YoVaultDoor>, status: YoBackupStatus, passkeys: Boolean = passkeysOffered(),
+    ownDoor: Boolean = false, devices: Int? = null) {
     private fun door(doors: List<YoVaultDoor>, kind: Int) = doors.firstOrNull { it.kind.toInt() == kind }
-    val recoveryKey = door(doors, 1)?.let { if (it.confirmed) R.string.ways_saved else R.string.ways_not_confirmed } ?: R.string.ways_off
-    val passkeyCount = doors.count { it.kind.toInt() == 2 }
-    val keychain = door(doors, 3)?.let { if (it.confirmed) R.string.ways_used else R.string.ways_on } ?: R.string.ways_off
+    /** Another device's cloud copy: the vault does not say whose (an iPhone's iCloud Keychain, another Android's Google
+     *  backup), nor whether it ever got there, only whether it was used. None for this phone's own door (`ownDoor`),
+     *  made with the vault whether or not it is backed up. */
+    val cloudBackup = door(doors, 3)?.takeIf { !ownDoor }?.let { if (it.confirmed) R.string.ways_used else R.string.ways_not_confirmed }
     val nudge = when (status) {
         // A phone that can make no passkey (F-Droid below Android 14) is told of the recovery key alone.
         YoBackupStatus.KEYCHAIN_ONLY -> if (passkeys) R.string.ways_second else R.string.ways_second_key
-        YoBackupStatus.ONLY_THIS_DEVICE -> if (passkeys) R.string.ways_only_this else R.string.ways_only_this_key
+        YoBackupStatus.ONLY_THIS_DEVICE -> when {
+            devices == 1 -> if (passkeys) R.string.ways_only_this else R.string.ways_only_this_key
+            else -> if (passkeys) R.string.ways_only_linked else R.string.ways_only_linked_key
+        }
         else -> null
     }
 }
 
 private fun YoDevice.title(platform: String) = name?.takeIf { it.isNotEmpty() } ?: platform
 
-@Composable internal fun DevicesPage(repo: Repository, ownNumber: UByte?, devices: List<YoDevice>?, loadError: String?, refresh: () -> Unit, scan: () -> Unit) {
+@Composable internal fun DevicesPage(repo: Repository, hasVault: Boolean, ownNumber: UByte?, devices: List<YoDevice>?, loadError: String?, refresh: () -> Unit, scan: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var removeError by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<YoDevice?>(null) }
-    var ways by remember { mutableStateOf<WaysBack?>(null) }
     var naming by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(devices) { ways = withContext(Dispatchers.IO) { runCatching { repo.waysBack() }.getOrNull() } }
     Section(null, null, Setting(stringResource(R.string.md_add_device), Icons.Default.QrCodeScanner, onClick = scan))
-    ways?.let { w ->
-        val passkeyValue = if (w.passkeyCount == 0) stringResource(R.string.ways_off) else w.passkeyCount.toString()
-        Section(stringResource(R.string.ways_back), w.nudge?.let { stringResource(it) },
-            Setting(stringResource(R.string.ways_recovery_key), Icons.Default.Key, value = stringResource(w.recoveryKey)),
-            if (passkeysOffered() || w.passkeyCount > 0) Setting(stringResource(R.string.passkeys_title), Icons.Default.Fingerprint, value = passkeyValue) else null,
-            Setting(stringResource(R.string.ways_google), Icons.Default.Cloud, value = stringResource(w.keychain)))
-    }
     if (loadError != null) {
         Text(loadError)
         TextButton(onClick = refresh) { Text(stringResource(R.string.settings_retry)) }
@@ -102,7 +112,8 @@ private fun YoDevice.title(platform: String) = name?.takeIf { it.isNotEmpty() } 
             Setting(device.title(stringResource(device.platform())), leading = { DeviceIcon(device) },
                 supporting = if (own) stringResource(R.string.md_this_device) else lastSeen(device),
                 trailing = if (ownNumber == null) null else if (own) {
-                    if (ways == null) null else { {
+                    // The vault keeps the name.
+                    if (!hasVault) null else { {
                         TextButton(onClick = { naming = device.name.orEmpty() }) { Text(stringResource(R.string.ways_rename)) }
                     } }
                 } else { {
@@ -143,13 +154,14 @@ private fun YoDevice.title(platform: String) = name?.takeIf { it.isNotEmpty() } 
             confirmButton = { TextButton(enabled = !busy, onClick = {
                 busy = true
                 scope.launch {
+                    val origin = repo.sessions.origin
                     try {
                         withContext(Dispatchers.IO) { repo.removeDevice(device.number) }
                         removing = null
                         refresh()
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
-                        if (e is YoException.Replaced) repo.command { throw e }
+                        repo.ifReplaced(e, origin)
                         if (e is YoException.Refused && e.status.toInt() == 404) {
                             removing = null
                             refresh()
@@ -184,16 +196,17 @@ private fun YoDevice.title(platform: String) = name?.takeIf { it.isNotEmpty() } 
                         busy = true
                         error = null
                         scope.launch {
+                            val origin = repo.sessions.origin
                             try {
                                 withContext(Dispatchers.IO) { repo.approveDevice(offer) }
-                                repo.showDeviceBanner()
                                 onLinked()
                             } catch (e: CancellationException) { throw e }
                             catch (e: Exception) {
-                                if (e is YoException.Replaced) repo.command { throw e }
+                                repo.ifReplaced(e, origin)
                                 when ((e as? YoException.Refused)?.status?.toInt()) {
-                                    404 -> { error = res.getString(R.string.md_expired_other); dead = true }
-                                    409 -> { error = res.getString(R.string.md_already_used); dead = true }
+                                    // The hub forgets a used code once the new device took its answer: a 404 from
+                                    // then on, as an expired one.
+                                    404, 409 -> { error = res.getString(R.string.md_expired_other); dead = true }
                                     else -> error = friendlyError(context, e)
                                 }
                             } finally { busy = false }
@@ -235,7 +248,8 @@ private fun YoDevice.title(platform: String) = name?.takeIf { it.isNotEmpty() } 
     Column(Modifier.fillMaxSize().imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Gone while the confirmation is up, so a new code shown meanwhile is read once it closes.
         if (!paste && !showingCode && offer == null)
-            QrCamera(Modifier.fillMaxWidth().weight(1f), continuous = true) {
+            QrCamera(Modifier.fillMaxWidth().weight(1f), stringResource(R.string.settings_camera_denied),
+                stringResource(R.string.settings_no_camera), continuous = true) {
                 if (offer == null && friend == null && !checking) read(it.text)
             }
         else Spacer(Modifier.weight(1f))
@@ -273,8 +287,8 @@ private fun YoDevice.title(platform: String) = name?.takeIf { it.isNotEmpty() } 
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = Amethyst, contentColor = Color.White) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.md_limit), style = MaterialTheme.typography.headlineMedium)
-                Text(stringResource(R.string.md_limit_message))
+                Text(pluralStringResource(R.plurals.md_limit, request.devices.size, request.devices.size), style = MaterialTheme.typography.headlineMedium)
+                Text(stringResource(replaceDeviceText(request.devices.size)))
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).selectableGroup()) {
                     request.devices.forEach { device ->
                         val selected = picked == device.number

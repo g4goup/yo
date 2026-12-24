@@ -17,7 +17,8 @@ resources:
   # Settings › Licenses: the commit of the build and every licence (dev/licenses.sh makes it, ignored).
   - Resources/Licenses.txt
   # Siri and Shortcuts in German (Info.plist CFBundleLocalizations): the App Shortcuts' phrases (YoShortcuts.swift)
-  # in German, which Siri reads from the bundle's de.lproj.
+  # in German, which Siri reads from the bundle's de.lproj; and example phrases for the SiriKit intents
+  # (AppIntentVocabulary.plist), which App Store Connect asks for in every .lproj (dev/apple_notes.py).
   - Resources/de.lproj
   # Settings' languages (#39): Settings/<code>.strings, a folder at the bundle's root (SettingsLanguage.swift reads
   # them itself; not lproj, so the rest of the app stays English).
@@ -35,6 +36,15 @@ resources:
   - Resources/IconOriginal@2x.png
   - Resources/IconOriginal@3x.png
   - Resources/IconStandard@3x.png
+  # The same for the iPad (CFBundleIcons~ipad): 152 and 167 px.
+  - Resources/IconLilac2015-76x76@2x~ipad.png
+  - Resources/IconLilac2015-83.5x83.5@2x~ipad.png
+  - Resources/IconOG2014-76x76@2x~ipad.png
+  - Resources/IconOG2014-83.5x83.5@2x~ipad.png
+  - Resources/IconNegative-76x76@2x~ipad.png
+  - Resources/IconNegative-83.5x83.5@2x~ipad.png
+  - Resources/IconOriginal-76x76@2x~ipad.png
+  - Resources/IconOriginal-83.5x83.5@2x~ipad.png
   # The welcome's pictures of the app (Intro.swift), taken in the Simulator.
   - Resources/IntroTap@3x.png
   - Resources/IntroYoBack@3x.png

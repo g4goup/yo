@@ -1,0 +1,233 @@
+package app.justyo.android
+
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+
+/** "Offline" tapped: new connections, the inbox's look from before ends at once, nothing that sends is cut off. */
+class HubLinesTest {
+    private val server = ServerSocket(0)
+    private val requests = CopyOnWriteArrayList<kotlin.Pair<String, Socket>>()
+    private var now = 0L
+    private val others = AtomicInteger()
+    /** What closes sockets, held back when a test says so. */
+    @Volatile private var held: MutableList<() -> Unit>? = null
+    private val lines = HubLines({ now }, { others.incrementAndGet() }, { work -> held?.add(work) ?: work() }) { OkHttpClient.Builder().readTimeout(20, TimeUnit.SECONDS).build() }
+    init {
+        // A hub that takes each request and answers only when told to.
+        thread(isDaemon = true) { runCatching { while (true) server.accept().let { socket -> thread(isDaemon = true) { runCatching {
+            val input = socket.getInputStream().bufferedReader()
+            while (true) {
+                val first = input.readLine() ?: break
+                while (input.readLine().isNotEmpty()) Unit
+                requests += first to socket
+            }
+        } } } } }
+    }
+    @After fun end() = server.close()
+
+    private lateinit var asked: Request
+    private lateinit var last: okhttp3.Call
+    private class Asked { @Volatile var code = 0; lateinit var on: Thread; fun ends(ms: Long): Boolean { on.join(ms); return !on.isAlive } }
+    private fun ask(method: String, path: String, line: OkHttpClient = lines.signed) = Asked().also { asked ->
+        val url = Request.Builder().url("http://127.0.0.1:${server.localPort}$path").method(method, if (method == "GET") null else "".toRequestBody())
+        this.asked = HubLines.mark(url, method, path).build()
+        val call = line.newCall(this.asked)
+        last = call
+        val before = requests.size
+        asked.on = thread { runCatching { call.execute().use { asked.code = it.code } } }
+        for (i in 0..200) if (requests.size == before) Thread.sleep(10)
+    }
+    private fun answer(path: String) = requests.first { path in it.first }.second.getOutputStream().run {
+        write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".toByteArray()); flush()
+    }
+
+    private fun reply(to: Socket) = to.getOutputStream().run { write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".toByteArray()); flush() }
+    private fun answerLast() = reply(requests.last().second)
+    private fun answerAll() = requests.forEach { runCatching { reply(it.second) } }
+
+    @Test fun theInboxLookEndsAtOnceAndASendGoesOn() {
+        val look = ask("GET", "/v1/inbox?wait=25")
+        val send = ask("POST", "/v1/messages")
+        val told = AtomicInteger()
+        assertTrue(lines.renew { assertTrue("told before the look ends", look.on.isAlive); told.incrementAndGet() })
+        assertEquals(1, told.get())
+        assertTrue("the look from before ends", look.ends(2_000))
+        assertFalse("a send is not cut off", send.ends(300))
+        answer("/v1/messages")
+        assertTrue(send.ends(2_000))
+        assertEquals(200, send.code)
+        assertEquals("sent once", 1, requests.count { "/v1/messages" in it.first })
+    }
+
+    @Test fun whatStartsAfterItGoesOnANewConnection() {
+        ask("GET", "/v1/devices").let { answer("/v1/devices"); it.ends(2_000) }
+        ask("GET", "/v1/again").let { answer("/v1/again"); it.ends(2_000) }
+        assertSame("kept between requests", requests[0].second, requests[1].second)
+        lines.renew()
+        ask("GET", "/v1/new").let { answer("/v1/new"); it.ends(2_000) }
+        assertNotSame(requests[0].second, requests[2].second)
+    }
+
+    @Test fun aLostNetworkEndsWhatIsUnderWayAndItsConnections() {
+        ask("GET", "/v1/devices").let { answer("/v1/devices"); it.ends(2_000) }
+        val send = ask("POST", "/v1/messages")
+        lines.lost()
+        assertTrue("nothing waits for an answer that cannot come", send.ends(2_000))
+        assertEquals(0, send.code)
+        ask("GET", "/v1/new").let { answer("/v1/new"); it.ends(2_000) }
+        assertNotSame("never on a connection of the lost network", requests[0].second, requests.last().second)
+        assertFalse("no tap", lines.renewedWithin(60_000))
+    }
+
+    @Test fun aLostNetworkEndsAlsoWhatWentOnFromBefore() {
+        val send = ask("POST", "/v1/messages")
+        lines.changed { }; lines.changed { }
+        assertFalse(send.ends(300))
+        lines.lost()
+        assertTrue(send.ends(2_000))
+    }
+
+    @Test fun anotherNetworkEndsTheLookAndLeavesASend() {
+        ask("GET", "/v1/devices").let { answer("/v1/devices"); it.ends(2_000) }
+        val look = ask("GET", "/v1/inbox?wait=25")
+        val send = ask("POST", "/v1/messages")
+        repeat(2) { lines.changed { } }
+        assertEquals("Cronet's too, each time", 2, others.get())
+        assertTrue(look.ends(2_000))
+        assertFalse("a send is not cut off", send.ends(300))
+        answer("/v1/messages"); assertTrue(send.ends(2_000)); assertEquals(200, send.code)
+        ask("GET", "/v1/new").let { answer("/v1/new"); it.ends(2_000) }
+        assertTrue("a new connection", requests.dropLast(1).none { it.second === requests.last().second })
+        assertFalse("no tap", lines.renewedWithin(60_000))
+    }
+
+    @Test fun aLookEndedHereIsNotTheNetworksFault() {
+        val cut = ask("GET", "/v1/inbox?wait=25"); val first = asked.tag(HubLines.Look::class.java)!!
+        lines.changed { }; assertTrue(cut.ends(2_000)); assertTrue(first.cut)
+        val lost = ask("GET", "/v1/inbox?wait=0"); val second = asked.tag(HubLines.Look::class.java)!!
+        lines.lost(); assertTrue(lost.ends(2_000)); assertFalse("no network is", second.cut)
+    }
+
+    private fun asked(call: okhttp3.Call) = call.request().tag(HubLines.Look::class.java)!!
+    private val questions = AtomicInteger()
+    private fun unanswered(there: Boolean, front: Boolean = true) =
+        Unanswered(lines, 300, front = { front }, there = { questions.incrementAndGet(); there }, ready = {})
+    /** As `HubTransport.request`: asked, and watched. */
+    private fun watched(by: Unanswered, method: String, path: String, node: Boolean = false, line: OkHttpClient = lines.signed) =
+        ask(method, path, line).also { by.Watch(last, line, node) }
+
+    @Test fun aSendWithoutAnAnswerIsAskedAgainOnANewConnection() {
+        val by = unanswered(true)
+        val look = ask("GET", "/v1/inbox?wait=25"); val tag = asked(last)
+        val first = watched(by, "POST", "/v1/inbox/a"); val second = watched(by, "POST", "/v1/inbox/b")
+        assertTrue(first.ends(2_000)); assertTrue(second.ends(2_000)); assertTrue(look.ends(2_000))
+        assertFalse("lost, so the silent node rests", tag.cut)
+        ask("POST", "/v1/inbox/a").let { answerLast(); assertTrue(it.ends(2_000)); assertEquals(200, it.code) }
+        assertTrue("a new connection", requests.dropLast(1).none { it.second === requests.last().second })
+        assertEquals("one question for both", 1, questions.get())
+        // On the new ones the hub may only be slow: not again so soon, but in the end.
+        val slow = watched(by, "POST", "/v1/inbox/c")
+        assertFalse(slow.ends(800))
+        assertTrue(lines.rest() > 0)
+    }
+
+    /** Begun just before the others were found dead: it hung there for its whole time (73 s). */
+    @Test fun oneBegunJustBeforeIsFoundByItself() {
+        val by = unanswered(true)
+        val first = watched(by, "POST", "/v1/inbox/a"); Thread.sleep(250)
+        val late = watched(by, "POST", "/v1/inbox/b")
+        assertTrue(first.ends(1_000)); assertFalse("not with the first: it has its own time", late.ends(50))
+        assertTrue(late.ends(1_000))
+    }
+
+    @Test fun aSilentNodeIsLeftEachTime() {
+        val by = unanswered(true)
+        repeat(3) { assertTrue(watched(by, "POST", "/v1/inbox/a", node = true).ends(1_500)) }
+    }
+
+    /** The inbox waits on the signed line, a Yo goes on the anonymous one: at the same silent node. */
+    @Test fun aSilentNodeEndsTheLookOnTheOtherLineToo() {
+        val by = unanswered(true)
+        assertTrue(watched(by, "POST", "/v1/inbox/a", node = true, line = lines.anonymous).ends(1_500))
+        val look = ask("GET", "/v1/inbox?wait=25"); val tag = asked(last)
+        assertTrue("no new connections so soon", lines.rest() > 0)
+        assertTrue(watched(by, "POST", "/v1/inbox/b", node = true, line = lines.anonymous).ends(1_500))
+        assertTrue("incoming waited its 70 s there", look.ends(1_000)); assertFalse(tag.cut)
+    }
+
+    @Test fun anOldConnectionFoundDeadLeavesTheLookOnTheNewOne() {
+        val by = unanswered(true); val old = lines.anonymous
+        val first = watched(by, "POST", "/v1/inbox/a"); Thread.sleep(200)
+        val late = watched(by, "POST", "/v1/inbox/b", line = old)
+        assertTrue(first.ends(1_000))
+        val look = ask("GET", "/v1/inbox?wait=25")
+        assertTrue(late.ends(1_000)); assertFalse(look.ends(300))
+    }
+
+    @Test fun comingToTheFrontEndsOnlyTheLookFromBefore() {
+        val before = ask("GET", "/v1/inbox?wait=25"); val told = AtomicInteger()
+        held = mutableListOf()
+        lines.opened { told.incrementAndGet() }
+        val asked = ask("GET", "/v1/inbox?wait=0")
+        held!!.forEach { it() }
+        assertTrue(before.ends(1_000)); assertFalse("asked by the return itself", asked.ends(300)); assertEquals(1, told.get())
+    }
+
+    @Test fun withoutTheHubOrInTheBackgroundNothingEnds() {
+        val behind = watched(unanswered(true, front = false), "POST", "/v1/inbox/b")
+        assertFalse(behind.ends(800)); assertEquals(0, questions.get())
+        val send = watched(unanswered(false), "POST", "/v1/inbox/a")
+        assertFalse(send.ends(800)); assertEquals(1, questions.get())
+        answerAll(); assertTrue(send.ends(2_000)); assertEquals(200, send.code)
+    }
+
+    @Test fun whatMayOnlyBeSlowGoesOn() {
+        val upload = ask("PUT", "/v1/blobs/x"); val signUp = ask("POST", "/v1/register"); val write = ask("PUT", "/v1/storage")
+        assertTrue(watched(unanswered(true), "POST", "/v1/inbox/a").ends(2_000))
+        for (it in listOf(upload, signUp, write)) assertFalse(it.ends(200))
+    }
+
+    @Test fun whatHasAnAnswerIsLeftAlone() {
+        val by = unanswered(true); val line = lines.signed
+        val send = ask("GET", "/v1/storage"); by.Watch(last, line, false).end()
+        assertFalse(send.ends(800)); assertEquals(0, questions.get())
+    }
+
+    @Test fun whatIsDueAtOnce() {
+        fun due(method: String, path: String, size: Int = 100) = HubLines.due(method, path, size)
+        assertFalse(due("GET", "/v1/inbox?wait=25&split=1")); assertTrue(due("GET", "/v1/inbox?wait=0&split=1"))
+        assertTrue(due("POST", "/v1/inbox/a")); assertTrue(due("POST", "/v1/lookup")); assertTrue(due("GET", "/v1/storage/pages/3"))
+        assertFalse("large", due("POST", "/v1/inbox/a", 65_537))
+        assertFalse(due("PUT", "/v1/blobs/x")); assertFalse(due("PUT", "/v1/blobs/t/x")); assertFalse(due("GET", "/v1/blobs/x"))
+        assertFalse("handed out once", due("GET", "/v1/link/x"))
+        assertFalse(due("POST", "/v1/register")); assertFalse(due("PUT", "/v1/storage"))
+    }
+
+    @Test fun manyTapsAreOne() {
+        val told = AtomicInteger()
+        val taps = (1..20).count { lines.renew { told.incrementAndGet() } }
+        assertEquals(1, taps); assertEquals(1, told.get())
+        val look = ask("GET", "/v1/inbox?wait=0")
+        now += TimeUnit.MILLISECONDS.toNanos(HubLines.AGAIN_MS - 1)
+        assertFalse(lines.renew()); assertFalse("the look it began goes on", look.ends(300))
+        now += TimeUnit.MILLISECONDS.toNanos(1)
+        assertTrue(lines.renew()); assertTrue(look.ends(2_000))
+    }
+
+    @Test fun onlyTheInboxLooks() {
+        assertTrue(HubLines.looks("GET", "/v1/inbox?wait=25&split=1"))
+        assertFalse(HubLines.looks("POST", "/v1/inbox"))
+        assertFalse(HubLines.looks("GET", "/v1/inboxes"))
+        assertFalse(HubLines.looks("GET", "/v1/blobs/a"))
+    }
+}

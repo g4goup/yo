@@ -10,7 +10,8 @@ import YoCore
 /// The one place that decides which network failures and hub answers are expected, never reported as problems: the
 /// phone offline or timing out, a request cancelled, the phone's clock, the update the hub asks for (426), a limit,
 /// the device replaced, a signed request's first 401 (the core signs again and retries), and answers the core takes as
-/// protocol outcomes, the proxy in front of the hub with the hub away (502, 504: a deploy's restart), a TLS handshake or
+/// protocol outcomes, the proxy in front of the hub with the hub away (502, 504: a deploy's restart; 520: the edge's
+/// answer for an origin's reply empty or cut), a TLS handshake or
 /// answer broken on the way (-1200 without a refused certificate, -1017, a socket's POSIX error: a captive portal, a bad
 /// network). A problem, reported: a 401 left after that retry, the hub failing (500, 503), a certificate refused, a
 /// storage failure, a message that does not decrypt.
@@ -21,8 +22,9 @@ enum Noise {
     // A 410: this device was replaced, which the app shows. 426: the app asks for the update. A limit, or no room
     // now (inbox, blobs or disk): try later.
     if [410, 426, 429, 507].contains(status) { return true }
-    // The proxy in front of the hub while the hub restarts (a deploy) or answers late: the core tries again.
-    if status == 502 || status == 504 { return true }
+    // The proxy in front of the hub while the hub restarts (a deploy) or answers late: the core tries again. 520:
+    // Cloudflare's for an origin's answer empty or cut, passing; the hub logs its own failures.
+    if [502, 504, 520].contains(status) { return true }
     switch method {
     case "GET":
       // A username checked while typed, no storage yet, or no backup behind the chosen passkey or key.
@@ -49,6 +51,21 @@ enum Noise {
     }
   }
 
+  /// Whether an answer inside OHTTP (`HubTransport.opened`) is a problem, by `status`'s rules. Who signed it is not told
+  /// there: a request that does not go anonymous names the account, so its first 401 (a wrong phone clock) is expected
+  /// too; one left after the core's retry is reported as the core's error (`Refused/401`). Never a report's own upload.
+  /// `later`: the mesh's (`503` with `Retry-After`: an election, a node just gone), counted as expected
+  /// unless it stays (`Laters`).
+  static func reported(_ status: UInt16, method: String, path: String, anonymous: Bool, later: Bool = false) -> Bool {
+    let route = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+    guard status >= 400, !ownUpload(route), !(later && status == 503) else { return false }
+    return !Self.status(status, method: method, route: route, signed: !anonymous)
+  }
+
+  /// A report's own upload: whatever becomes of it is never reported, or that report would fail the same way and tell
+  /// of itself for ever.
+  static func ownUpload(_ route: String) -> Bool { route == "/v1/help/error" || route == "/v1/help/crash" }
+
   // A "bad URL" for the fixed hub address can come from a proxy or VPN. An answer that does not parse (-1017) is a
   // captive portal's or a cut connection's.
   private static let offline: Set<Int> = [
@@ -68,7 +85,45 @@ enum Noise {
   }
 
   static func fallback(_ code: String) -> Bool {
-    ["network", "hubStatus/426", "hubStatus/429", "hubStatus/502", "hubStatus/504"].contains(code)
+    ["network", "clock", "hubStatus/426", "hubStatus/429", "hubStatus/502", "hubStatus/504", "hubStatus/520"].contains(code)
+  }
+}
+
+/// The hub's "later" (`503` with `Retry-After`) by request. One is expected: an election or a node just gone is over in
+/// moments, and the next try is answered. One that stays is a problem (a node stuck, the mesh without a majority), and
+/// nothing else would tell of it: the core hands a `503` on at the first one, so its error (`Refused/503`) says no more.
+struct Laters {
+  /// As long and as often the same request is answered so, without another answer in between.
+  static let lasting: Duration = .seconds(300)
+  static let least = 3
+  /// Further apart than this they are not one failure (a request made once a day).
+  static let apart: Duration = .seconds(3600)
+  private var runs: [String: (first: ContinuousClock.Instant, last: ContinuousClock.Instant, count: Int)] = [:]
+
+  struct Counted { let place: String, lasts: Bool }
+
+  /// Takes in an answer inside OHTTP: a "later" with the place it counts at, by its route (without what follows the
+  /// `?`: the inbox asked with and without waiting is one request). A report's own upload counts nowhere.
+  mutating func counted(method: String, path: String, later: Bool, now: ContinuousClock.Instant = .now) -> Counted? {
+    let route = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+    guard !Noise.ownUpload(route) else { return nil }
+    let place = "HubTransport.request \(method) " + route.split(separator: "/").prefix(2).joined(separator: "/")
+    let lasts = lasts(place, later: later, now: now)
+    return later ? Counted(place: place, lasts: lasts) : nil
+  }
+
+  /// Takes in an answer to `place` (method and route, never an id): whether "later" has stayed too long there.
+  mutating func lasts(_ place: String, later: Bool, now: ContinuousClock.Instant = .now) -> Bool {
+    guard later else {
+      runs[place] = nil
+      return false
+    }
+    var run = runs[place] ?? (first: now, last: now, count: 0)
+    if run.last.duration(to: now) > Self.apart { run = (first: now, last: now, count: 0) }
+    run.last = now
+    run.count += 1
+    runs[place] = run
+    return run.count >= Self.least && run.first.duration(to: now) >= Self.lasting
   }
 }
 
@@ -91,6 +146,13 @@ enum Diagnostics {
     if (error as NSError).domain == "CSIndexErrorDomain" {
       CountedErrors.record(domain: "CSIndexErrorDomain", place: "\(file):\(line) \(place)",
         code: String((error as NSError).code), expected: true)
+      return
+    }
+    // The phone's storage full (NSFileWriteOutOfSpaceError): the device's state, no fault of the app. What could not be
+    // written says so where it matters (a send not done is its banner); the database's "Full" stays a problem.
+    if (error as NSError).domain == NSCocoaErrorDomain, (error as NSError).code == NSFileWriteOutOfSpaceError {
+      CountedErrors.record(domain: NSCocoaErrorDomain, place: "\(file):\(line) \(place)",
+        code: String(NSFileWriteOutOfSpaceError), expected: true)
       return
     }
     if let yo = error as? YoError {
@@ -227,6 +289,7 @@ enum Diagnostics {
       for key in [pendingKey, "diagnostics.pending", "crashReports.pending", "crashReports.seen", "crashReports.history"] {
         UserDefaults.standard.removeObject(forKey: key)
       }
+      InstallID.defaults.removeObject(forKey: SharedAccess.endedKey)
     }
   }
 
@@ -234,14 +297,7 @@ enum Diagnostics {
     // Reflection's enum case name only, never its associated values (which can contain private data).
     let mirror = Mirror(reflecting: error)
     let domain = mirror.displayStyle == .enum ? String(reflecting: type(of: error)) : (error as NSError).domain
-    let code: String
-    if let yo = error as? YoError {
-      code = name(yo)
-    } else if mirror.displayStyle == .enum {
-      code = mirror.children.first?.label ?? String((error as NSError).code)
-    } else {
-      code = String((error as NSError).code)
-    }
+    let code = self.code(of: error)
     let tag = "\(file):\(line) \(place)"
     let epoch = UserDefaults.standard.string(forKey: generation)
     let uuid = UUID().uuidString
@@ -253,6 +309,21 @@ enum Diagnostics {
       append(text, kind: "error", epoch: epoch)
       send(epoch: epoch)
     }
+  }
+
+  /// The code an error is reported by: a core error's case by name, another enum's case name, else its NSError code.
+  /// AVFoundation's unknown error (-11800: a camera, a picked video, an export) names its cause only in the error
+  /// beneath it: "-11800/<domain> <code>" of that one. Never a description.
+  static func code(of error: Error) -> String {
+    let mirror = Mirror(reflecting: error)
+    if let yo = error as? YoError { return name(yo) }
+    if mirror.displayStyle == .enum { return mirror.children.first?.label ?? String((error as NSError).code) }
+    let error = error as NSError
+    guard error.domain == "AVFoundationErrorDomain", error.code == -11800,
+      let beneath = error.userInfo[NSUnderlyingErrorKey] as? NSError
+    else { return String(error.code) }
+    let domain = String(beneath.domain.map { $0 == "|" || $0.isNewline ? " " : $0 }.prefix(80))
+    return "\(error.code)/\(domain) \(beneath.code)"
   }
 
   /// A core error's case by name, never a number (a case without values had only its NSError code). Protocol carries
@@ -267,6 +338,7 @@ enum Diagnostics {
     case .GroupEmpty: "GroupEmpty"
     case .Outdated: "Outdated"
     case .Unconfirmed: "Unconfirmed"
+    case .Held: "Held"
     case .Replaced: "Replaced"
     case .DeviceLimit: "DeviceLimit"
     case .Protocol(let message):

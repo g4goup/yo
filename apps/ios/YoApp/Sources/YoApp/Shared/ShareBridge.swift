@@ -35,6 +35,8 @@ enum ShareBridge {
     let created: Date
     /// Not made small yet (the extension ran out of memory): the original's file extension; the app converts it.
     var original: String? = nil
+    /// The original is the part chosen in the trimmer: not asked for again. Else the app looks at its length first.
+    var cut: Bool? = nil
   }
 
   /// Without the group in the signature (Yo Dev from dev/push.sh) the container is nil and nothing is shared.
@@ -69,8 +71,8 @@ enum ShareBridge {
   }
 
   /// The media first, the note last: a share without its note is not there yet.
-  static func put(_ file: MediaFile, for friend: Friend, of owner: String) -> Bool {
-    guard let dir = outbox else { return false }
+  static func put(_ file: MediaFile, for friend: Friend, of owner: String) -> Share? {
+    guard let dir = outbox else { return nil }
     let share = Share(
       id: UUID(), owner: owner, to: friend.to, name: friend.name, kind: file.kind, width: file.width, height: file.height,
       durationMs: file.durationMs, created: .now)
@@ -78,29 +80,32 @@ enum ShareBridge {
       try file.data.write(to: media(share, in: dir), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
       try JSONEncoder().encode(share).write(
         to: note(share.id, in: dir), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-      return true
+      return share
     } catch {
       Diagnostics.record(error)
       try? FileManager.default.removeItem(at: media(share, in: dir))
-      return false
+      return nil
     }
   }
 
   /// An original the extension had no memory to convert, for the app to convert and send. Order as `put`.
-  static func putOriginal(_ url: URL, kind: MediaFile.Kind, for friend: Friend, of owner: String) -> Bool {
-    guard let dir = outbox else { return false }
+  static func putOriginal(
+    _ url: URL, kind: MediaFile.Kind, cut: Bool, for friend: Friend, of owner: String
+  ) -> Share? {
+    guard let dir = outbox else { return nil }
     let share = Share(
       id: UUID(), owner: owner, to: friend.to, name: friend.name, kind: kind, width: 0, height: 0, durationMs: 0,
-      created: .now, original: url.pathExtension.isEmpty ? (kind == .photo ? "jpg" : "mov") : url.pathExtension)
+      created: .now, original: url.pathExtension.isEmpty ? (kind == .photo ? "jpg" : "mov") : url.pathExtension,
+      cut: cut ? true : nil)
     do {
       try FileManager.default.copyItem(at: url, to: media(share, in: dir))
       try JSONEncoder().encode(share).write(
         to: note(share.id, in: dir), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-      return true
+      return share
     } catch {
       Diagnostics.record(error)
       try? FileManager.default.removeItem(at: media(share, in: dir))
-      return false
+      return nil
     }
   }
 
@@ -449,7 +454,12 @@ extension MessageKind {
 struct IntentSent: Codable, Sendable {
   let to: String
   var back = false
+  /// In the outbox only when it was noted: "Waiting to Send".
+  var waits: Bool?
   let at: Date
+  /// Before the core made the Yo, so never later than the Yo itself (`at` is, mostly). None in a note an older Yo left:
+  /// that one ends no "Not Delivered".
+  var began: Date?
 
   static let changed = Notification.Name("yo.intentSent")
   private static var darwinName: String { ShareBridge.group + ".intentSent" }
@@ -457,9 +467,9 @@ struct IntentSent: Codable, Sendable {
   /// A Yo sent a day ago is no news on opening.
   static let kept: TimeInterval = 24 * 3600
 
-  static func note(to: String, back: Bool) {
+  static func note(to: String, back: Bool, began: Date, at: Date = .now, waits: Bool = false) {
     guard let file else { return }
-    let notes = (read(file) + [IntentSent(to: to, back: back, at: .now)]).suffix(20)
+    let notes = (read(file) + [IntentSent(to: to, back: back, waits: waits, at: at, began: began)]).suffix(20)
     guard let data = try? JSONEncoder().encode(Array(notes)) else { return }
     try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     CFNotificationCenterPostNotification(

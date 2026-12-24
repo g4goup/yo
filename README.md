@@ -10,7 +10,7 @@ Tap a name to send an encrypted Yo, photo or video.</p>
 ## Under the hood
 
 Every Yo is end-to-end encrypted with the Signal protocol, and all apps share one [Rust core](core).<br>
-They talk to [Oy](https://github.com/chriopter/Oy), a Signal server that runs as a mesh near the users; bots live in [yo-services](https://github.com/YoAgain/yo-services) ([spec](core/SPEC.md)).
+They talk to [Oy](https://github.com/chriopter/Oy), a Signal server that runs as a mesh near the users via [Murmur](https://github.com/chriopter/murmur); bots live in [yo-services](https://github.com/YoAgain/yo-services) ([spec](core/SPEC.md)).
 
 <details>
 <summary><b>App</b></summary>
@@ -54,11 +54,15 @@ They talk to [Oy](https://github.com/chriopter/Oy), a Signal server that runs as
 #### CLI
 
 - `yo`: a Yo account on the command line. Text on a terminal, JSON when piped or with `--json`; bots use `yo listen`.
-- `yo signup NAME` (a bot unless `--human`), `yo lina` sends a Yo, `yo tui` (or bare `yo`) opens the friend list as
-  Yo bars. `yo help` lists the rest.
+- `yo signup NAME` makes an account (a bot unless `--human`), `yo signin --link` signs in to yours from the app.
+  `yo lina` sends a Yo, `yo tui` (or bare `yo`) opens the friend list as Yo bars. `yo help` lists the rest.
 - **Bots:** the normal CLI is fine for bots with few contacts. For bots that answer many people, use `--stateless`
   (`yo signin --link --stateless`, or `yo stateless on`): no friend list and nothing kept per person, set once per
   account on a device. The services on an Oy mesh run so.
+- **Not sent:** when `yo listen` says `not_sent`, a Yo was given up: the friend's key had changed and the new one never
+  came. `yo send NAME --as-request` sends it as a request instead; **Yo's server then sees who it is from**, which it
+  never does otherwise. For one person, not for a group. **An agent or script uses it only when the person asked for
+  exactly this**, never by itself.
 - **Install:** download `yo-linux-x86_64`, `yo-linux-aarch64` (static) or `yo-macos-arm64` from the
   [latest release](https://github.com/YoAgain/yo/releases/latest), check (`shasum -a 256 -c yo-linux-x86_64.sha256`,
   `gh attestation verify yo-linux-x86_64 -R YoAgain/yo`, offline `--bundle yo.sigstore.json`), then `chmod +x` and move
@@ -130,7 +134,7 @@ Protocol, client core and server come from [Oy](https://github.com/chriopter/Oy)
 | CLI | signed binaries as workflow artifacts (main, 90 days) | binaries on the release | binaries on the release |
 
 A release is `dev/release.sh VERSION notes.md` (or Actions → Release). The CLI ships in the same release as the apps;
-there are no CLI-only releases (the `cli-v1.0.4`–`cli-v1.0.7` of December 2026 stay as they are). A service node's
+there are no CLI-only releases. A service node's
 `yo-svc` is a signed build of a main commit: pinned by commit and sha256, checked with
 `gh attestation verify yo-linux-x86_64 -R YoAgain/yo`.
 
@@ -209,7 +213,7 @@ In full: [OyIP](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md), the
 - [Sealed sender to contacts: the server doesn't see who sent; requests to strangers are not sealed](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#33-contacts)
 - [Server sees: inbox, size bucket, time, IP address, lookups](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#11-goals)
 - [OHTTP with ML-KEM-1024: the proxy in front sees only IP, time, size (older apps also the app version)](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#41-transport)
-- [Outside OHTTP, a closed list: media by ticket, discovery, support; push via Apple, Google or your UnifiedPush distributor (no content)](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#41-transport)
+- [Outside OHTTP, a closed list: media by ticket, discovery; push via Apple, Google or your UnifiedPush distributor (no content)](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#41-transport)
 - [Padding: Yos 736 B, 1, 4, 16, 64 KiB; requests from 3 KiB](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#41-transport)
 
 #### Server

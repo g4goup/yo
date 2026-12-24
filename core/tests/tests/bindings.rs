@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use yo::{HttpResult, HttpTransport, MessageKind, YoClient, YoEvent};
 use yo_core::SendYo;
-use yo_tests::{random_u64, register_on, reopen, username, AppClient, Disk, Http, Process, TestHub};
+use yo_tests::{random_u64, register_on, reopen, username, AppClient, Disk, Http, Inside, Process, TestHub};
 
 struct App(Arc<Http>);
 
@@ -12,8 +12,11 @@ impl HttpTransport for App {
 
     fn request(&self, method: String, path: String, headers: Vec<yo::Header>, body: Vec<u8>) -> HttpResult {
         let headers: Vec<(String, String)> = headers.into_iter().map(|h| (h.name, h.value)).collect();
-        match yo_core::Transport::request(self.0.as_ref(), &method, &path, &headers, &body) {
-            Ok(r) => HttpResult { status: r.status, body: r.body, error: None, headers: Vec::new() },
+        match yo_core::Transport::request_headers(self.0.as_ref(), &method, &path, &headers, &body) {
+            Ok((r, said)) => {
+                let headers = said.into_iter().map(|(name, value)| yo::Header { name, value }).collect();
+                HttpResult { status: r.status, body: r.body, error: None, headers }
+            }
             Err(e) => HttpResult { status: 0, body: Vec::new(), error: Some(e), headers: Vec::new() },
         }
     }
@@ -47,21 +50,18 @@ fn the_app_layer_registers_by_username_and_restores_from_the_backup() {
     old.put_backup(b"{\"account\":1}".to_vec(), words.clone(), yo::YoPasskeyDoor::New { prf: prf.clone() }).unwrap();
     // A new phone: the record by the words alone, or by the passkey's user handle and PRF output; either opens it.
     let user = hex(&old.user_id());
-    let found = yo::open_backup(app(), None, by_words(), vec![]).unwrap().unwrap();
+    let found = yo::open_backup(app(), None, by_words()).unwrap().unwrap();
     let k = found.k.clone();
     assert_eq!((k.len(), found.sealed.clone()), (32, b"{\"account\":1}".to_vec()), "K is the core's");
     assert!(found.record.sealed.len() == 1024 && found.record.auth_passkey.len() == 32, "padded, both keys");
-    let by_passkey = yo::open_backup(app(), Some(user.clone()), passkey, vec![]).unwrap().unwrap();
+    let by_passkey = yo::open_backup(app(), Some(user.clone()), passkey).unwrap().unwrap();
     assert_eq!((by_passkey.k, by_passkey.sealed), (k.clone(), found.sealed.clone()));
     // Another passkey or other words fetch nothing: the hub answers as if there were no record.
     let other = yo::YoDoor::Passkey { prf: vec![9; 32] };
-    assert!(yo::open_backup(app(), Some(user.clone()), other, vec![]).unwrap().is_none());
+    assert!(yo::open_backup(app(), Some(user.clone()), other).unwrap().is_none());
     let other = yo::YoDoor::RecoveryKey { key: yo_tests::backup::recovery_key([4; 16]) };
-    assert!(yo::open_backup(app(), None, other, vec![]).unwrap().is_none());
-    assert!(
-        yo::open_backup(app(), None, yo::YoDoor::Passkey { prf: prf.clone() }, vec![]).is_err(),
-        "a passkey needs the id"
-    );
+    assert!(yo::open_backup(app(), None, other).unwrap().is_none());
+    assert!(yo::open_backup(app(), None, yo::YoDoor::Passkey { prf: prf.clone() }).is_err(), "a passkey needs the id");
     // The name registered again with the account key it holds.
     assert!(matches!(register(None), Err(yo::YoError::Refused { status: 409 })));
     let new = register(Some(secret)).unwrap();
@@ -70,31 +70,77 @@ fn the_app_layer_registers_by_username_and_restores_from_the_backup() {
     // The same words, the passkey kept: the same K (a content change), the passkey still opens it.
     let keep = yo::YoPasskeyDoor::Keep { record: found.record.clone() };
     new.put_backup(b"{\"same\":1}".to_vec(), words.clone(), keep).unwrap();
-    let same = yo::open_backup(app(), None, by_words(), vec![]).unwrap().unwrap();
+    let same = yo::open_backup(app(), None, by_words()).unwrap().unwrap();
     assert_eq!((same.k.clone(), same.sealed.clone()), (k.clone(), b"{\"same\":1}".to_vec()));
     // New words cannot keep the passkey's door (B1): the passkey is asked again, and K is new.
     let renewed = yo_tests::backup::recovery_key([5; 16]);
     let keep = yo::YoPasskeyDoor::Keep { record: same.record };
     assert!(matches!(new.put_backup(b"{}".to_vec(), renewed.clone(), keep), Err(yo::YoError::State)));
     new.put_backup(b"{}".to_vec(), renewed.clone(), yo::YoPasskeyDoor::New { prf: prf.clone() }).unwrap();
-    assert!(yo::open_backup(app(), None, by_words(), vec![]).unwrap().is_none());
-    let found =
-        yo::open_backup(app(), None, yo::YoDoor::RecoveryKey { key: renewed.clone() }, vec![]).unwrap().unwrap();
+    assert!(yo::open_backup(app(), None, by_words()).unwrap().is_none());
+    let found = yo::open_backup(app(), None, yo::YoDoor::RecoveryKey { key: renewed.clone() }).unwrap().unwrap();
     let passkey = yo::YoDoor::Passkey { prf: prf.clone() };
-    assert_eq!(yo::open_backup(app(), Some(user.clone()), passkey, vec![]).unwrap().unwrap().sealed, b"{}");
+    assert_eq!(yo::open_backup(app(), Some(user.clone()), passkey).unwrap().unwrap().sealed, b"{}");
     assert_ne!(found.k, k, "a new K with the new words");
     // The passkey removed: a new K again, the words alone open it.
     new.put_backup(b"{}".to_vec(), renewed.clone(), yo::YoPasskeyDoor::None).unwrap();
-    let alone = yo::open_backup(app(), None, yo::YoDoor::RecoveryKey { key: renewed }, vec![]).unwrap().unwrap();
+    let alone = yo::open_backup(app(), None, yo::YoDoor::RecoveryKey { key: renewed }).unwrap().unwrap();
     assert!(alone.record.by_passkey.is_empty() && alone.k != found.k);
-    assert!(yo::open_backup(app(), Some(user.clone()), yo::YoDoor::Passkey { prf }, vec![]).unwrap().is_none());
-    // Pinned to the test hub's key, the fetch takes the hub's signed answer (spec 4.1); another key's: refused.
-    let pinned = vec![yo_tests::hub_key().to_vec()];
-    assert!(yo::open_backup(app(), None, by_words(), pinned.clone()).unwrap().is_none(), "the old words: none");
-    let renewed = yo_tests::backup::recovery_key([5; 16]);
-    let door = || yo::YoDoor::RecoveryKey { key: renewed.clone() };
-    assert!(yo::open_backup(app(), None, door(), pinned).unwrap().is_some());
-    assert!(yo::open_backup(app(), None, door(), vec![vec![9; 32]]).is_err(), "not the hub's key");
+    assert!(yo::open_backup(app(), Some(user.clone()), yo::YoDoor::Passkey { prf }).unwrap().is_none());
+}
+
+/// A first backup replaces none. A hub that does not know the request (`405`) refuses it: nothing is written, and nothing
+/// sent in its place. One that does stores it once; another one after it is refused, and the first still opens.
+#[test]
+fn a_first_backup_replaces_none_and_a_hub_that_does_not_know_it_changes_nothing() {
+    let hub = TestHub::start();
+    let app = || Arc::new(App(Http::new(hub.url())));
+    let http = Http::new(hub.url());
+    let name = username(random_u64() % 1_000_000_000);
+    let line = Arc::new(App(http.clone()));
+    let client = register_on(line, Disk::new(), vec![7; 32], name, None, None, None, 0, String::new()).unwrap();
+    let (one, two) = (yo_tests::backup::recovery_key([3; 16]), yo_tests::backup::recovery_key([4; 16]));
+    let opens = |key: &str| {
+        let door = yo::YoDoor::RecoveryKey { key: key.to_owned() };
+        yo::open_backup(app(), None, door).unwrap().map(|o| o.sealed)
+    };
+    let first =
+        |content: &[u8], key: &str| client.put_first_backup(content.to_vec(), key.to_owned(), yo::YoPasskeyDoor::None);
+    http.fault(oyip::net::api::BACKUP, yo_tests::Fault::Answer(405));
+    assert!(matches!(first(b"one", &one), Err(yo::YoError::Refused { status: 405 })));
+    assert_eq!((client.has_backup().unwrap(), opens(&one)), (Some(false), None), "nothing written");
+    first(b"one", &one).unwrap();
+    first(b"one", &one).expect("sent again, its answer lost: done");
+    assert_eq!((client.has_backup().unwrap(), opens(&one)), (Some(true), Some(b"one".to_vec())));
+    assert!(matches!(first(b"two", &two), Err(yo::YoError::Refused { status: 409 })));
+    assert_eq!((opens(&one), opens(&two)), (Some(b"one".to_vec()), None), "the first one stays");
+}
+
+/// The app's transport to a hub that says this of the account's backup on every answer (none: a hub of before).
+struct Saying(App, Mutex<Option<&'static str>>);
+
+impl HttpTransport for Saying {
+    fn opened(&self, _: String, _: String, _: u16) {}
+
+    fn request(&self, method: String, path: String, headers: Vec<yo::Header>, body: Vec<u8>) -> HttpResult {
+        let mut answer = self.0.request(method, path, headers, body);
+        let said = self.1.lock().unwrap().map(|value| yo::Header { name: "yo-backup".into(), value: value.into() });
+        answer.headers.retain(|h| !h.name.eq_ignore_ascii_case("yo-backup"));
+        answer.headers.extend(said);
+        answer
+    }
+}
+
+#[test]
+fn a_backup_is_there_or_not_as_the_hub_says() {
+    let hub = TestHub::start();
+    let app = Arc::new(Saying(App(Http::new(hub.url())), Mutex::new(None)));
+    let name = username(random_u64() % 1_000_000_000);
+    let client = register_on(app.clone(), Disk::new(), vec![7; 32], name, None, None, None, 0, String::new()).unwrap();
+    for (says, has) in [(None, None), (Some("1"), Some(true)), (Some("0"), Some(false)), (Some("maybe"), None)] {
+        *app.1.lock().unwrap() = says;
+        assert_eq!(client.has_backup().unwrap(), has, "{says:?}");
+    }
 }
 
 fn hex(text: &str) -> Vec<u8> {
@@ -1036,6 +1082,60 @@ fn a_photo_whose_state_did_not_save_is_tried_again_later() {
     a.upload_media_to(yo::send_target(pb), sealed.media, sealed.ciphertext).unwrap();
 }
 
+/// The database out of room ("Full", the core's word for SQLITE_FULL) is the phone's storage: the banner says that, not
+/// "Something went wrong" or "Not Sent". Any other failed save is not.
+#[test]
+fn a_full_database_is_a_full_phone() {
+    let problem = |kind: &str| yo::product_problem_of(&yo::YoError::Save { message: kind.into() });
+    assert_eq!(problem("Full"), yo_ui::Problem::StorageFull);
+    assert_eq!(
+        problem("Io/4874"),
+        yo_ui::Problem::StorageFull,
+        "no room for its shared memory file (SQLITE_IOERR_SHMSIZE)"
+    );
+    for other in ["Busy", "Io/5386", "InvalidDatabase"] {
+        assert_eq!(problem(other), yo_ui::Problem::Failed, "{other}");
+    }
+}
+
+/// A Yo the core did not take, kept by the app with its number: whether it goes by itself later (the bar says that it
+/// waits) or its bar asks. Both apps go by this.
+#[test]
+fn a_kept_yo_goes_later_for_what_passes() {
+    use yo::YoError as E;
+    let save = |kind: &str| E::Save { message: kind.into() };
+    let later = [
+        E::Network { message: "no way".into() },
+        E::Clock,
+        E::Closed,
+        E::Refused { status: 429 },
+        E::Refused { status: 503 },
+        save("Busy"),
+        save(yo_core::statedb::TURN_ENDED),
+        save("Full"),
+        save("Io/4874"),
+    ];
+    for error in later {
+        assert!(yo::yo_goes_later(&error), "{error:?}");
+    }
+    let asks = [
+        E::State,
+        E::Refused { status: 400 },
+        E::Refused { status: 426 },
+        E::Protocol { message: "?".into() },
+        E::Blocked,
+        E::NotOnYo,
+        E::GroupEmpty,
+        save("undelivered"),
+        save("Io/5386"),
+        save("InvalidDatabase"),
+        save(yo_core::statedb::STALE),
+    ];
+    for error in asks {
+        assert!(!yo::yo_goes_later(&error), "{error:?}");
+    }
+}
+
 /// The app's transport with the blob store down: every upload fails.
 struct NoBlobs(App);
 
@@ -1125,6 +1225,50 @@ fn the_app_layer_makes_a_group_and_yos_it() {
     assert!(c.groups().unwrap()[0].left);
 }
 
+/// Leaving a group: the "left" picture first while someone else is in it, at once when nobody is; what this phone does
+/// not know yet (someone added from the account's other device) is read first, and without a connection nothing is
+/// taken for empty.
+#[test]
+fn leaving_asks_who_else_is_in_the_group() {
+    use yo::GroupLeaving;
+    let mut config = oy_hub::config::Config::for_tests();
+    config.yo_mut().add_devices = true;
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let n = random_u64() % 1_000_000_000;
+    let (name, mia) = (username(n), username(n + 7));
+    let a = client(&hub, &name, "LEO", Disk::new());
+    let id = a.create_group("FAMILY".into(), Vec::new()).unwrap().id;
+    assert!(matches!(a.leaving_group(id.clone()).unwrap().how, GroupLeaving::Alone));
+
+    // The group is in the account's storage before the other device reads it.
+    a.write_storage().unwrap();
+    let secret = a.account_secret().try_into().unwrap();
+    let push = oyip::net::api::Push::none();
+    let mut other = yo_core::Client::register_username(Http::new(hub.url()), &name, Some(secret), None, push).unwrap();
+    other.maintenance().unwrap();
+    other.fetch_stored_group(&id).unwrap();
+    let mut mia = yo_tests::register(Http::new(hub.url()), &mia, None);
+    other.add_to_group(&id, &[mia.user_id().to_owned()]).unwrap();
+    // Her app takes it in and says yes: the members hear of it.
+    mia.sync(0).unwrap();
+    mia.accept_group(&id).unwrap();
+    let members = || a.groups().unwrap().into_iter().find(|g| g.id == id).unwrap().members.len();
+    assert_eq!(members(), 1, "this phone does not know yet");
+    let leaving = a.leaving_group(id.clone()).unwrap();
+    assert!(matches!(leaving.how, GroupLeaving::Others), "she is told, the group is not empty");
+    assert!(leaving.events.iter().any(|e| matches!(e, YoEvent::GroupChanged { group } if *group == id)));
+    assert_eq!(members(), 2);
+
+    mia.leave_group(&id).unwrap();
+    drain(&a);
+    a.leave_group(id.clone()).unwrap();
+    assert!(matches!(a.leaving_group(id.clone()).unwrap().how, GroupLeaving::Gone), "left already: nothing to do");
+
+    let alone = a.create_group("OFFLINE".into(), Vec::new()).unwrap().id;
+    drop(hub);
+    assert!(matches!(a.leaving_group(alone), Err(yo::YoError::Network { .. })), "not known: not empty");
+}
+
 /// Background time refused: no write and no unlock, but reads go on (they need no turn), and the client can write
 /// again when time is available.
 #[test]
@@ -1137,6 +1281,8 @@ fn a_refused_shared_turn_can_be_retried() {
         unlocks: AtomicUsize,
     }
     impl yo::StateLock for Retry {
+        fn doing(&self, _: String) {}
+
         fn lock(&self) -> Result<(), yo::YoError> {
             if self.refused.load(Ordering::Relaxed) {
                 return Err(yo::YoError::Network { message: "background time ended".into() });
@@ -1196,6 +1342,8 @@ fn a_turn_taken_back_writes_nothing_and_the_next_step_starts_from_the_database()
         revoked: AtomicBool,
     }
     impl yo::StateLock for Revocable {
+        fn doing(&self, _: String) {}
+
         fn lock(&self) -> Result<(), yo::YoError> {
             yo::StateLock::lock(self.process.as_ref())
         }
@@ -1313,6 +1461,8 @@ fn the_app_layer_reads_and_marks_support_replies() {
         oy_hub::config::Config { admin_token: Some("test-token".into()), ..oy_hub::config::Config::for_tests() };
     let hub = TestHub::start_with(config, "127.0.0.1:0");
     // Help goes by the install id, without an account (spec 4).
+    // Only once the hub is named, as the apps do; the test's `Http` wraps it (no key of this hub is pinned).
+    yo::use_hub(hub.url().to_owned(), false);
     let app = Arc::new(App(Http::new(hub.url())));
     let install = yo_core::help::new_install_id();
     assert!(yo::help_thread(app.clone(), install.clone()).unwrap().messages.is_empty());
@@ -1433,6 +1583,34 @@ fn a_registration_tried_again_after_a_lost_answer_keeps_its_device() {
     assert_eq!(yos(&drain(&new), &b.user_id()), 1, "the Yo for the device the hub took arrives");
 }
 
+/// A Yo to a group with more strangers than the hub takes requests to at once: the group's bar (`group:ID`, as the apps
+/// ask) says it still waits for some, not the banner; no more once they answered.
+#[test]
+fn a_groups_bar_says_that_strangers_in_it_still_wait() {
+    let mut config = oy_hub::config::Config::for_tests();
+    config.limits.request_recipients_per_sender = 2;
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let n = random_u64() % 1_000_000_000;
+    let a = client(&hub, &username(n), "ALICE", Disk::new());
+    let others: Vec<_> = (1..=4).map(|i| client(&hub, &username(n + i), "MEMBER", Disk::new())).collect();
+    for one in others.iter().chain([&a]) {
+        one.sync(0).unwrap();
+        one.maintenance().unwrap();
+    }
+    let group = a.create_group("Crowd".into(), others.iter().map(|c| c.user_id()).collect()).unwrap().id;
+    a.send(yo::SendTarget::Group { id: group.clone() }, yo::MessageKind::Yo).unwrap();
+    assert!(a.request_held(format!("group:{group}")), "two of four wait");
+    assert_eq!(a.waiting_unheld(), 0, "no banner");
+    for one in &others {
+        one.accept(a.user_id()).unwrap();
+    }
+    for _ in 0..2 {
+        a.sync(0).unwrap();
+        a.after_sync().unwrap();
+    }
+    assert!(!a.request_held(format!("group:{group}")), "everyone has it");
+}
+
 /// More Yos to a stranger than a request's bucket holds (spec 4.1, 10 at once a pair): each send is fine, the rest
 /// waits quietly. The stranger says yes: their key comes, and all that waited goes at once as a contact's, also when
 /// the notification service took the key in while the app slept.
@@ -1499,7 +1677,7 @@ impl HttpTransport for Headed {
         for h in headers {
             request = request.header(h.name, h.value);
         }
-        let response = request.send().unwrap();
+        let response = request.inside().unwrap();
         let headers = response
             .headers()
             .iter()
@@ -1566,10 +1744,11 @@ fn the_app_layer_registers_past_the_device_limit_in_place_of_a_chosen_device() {
             .unwrap();
     }
     let disk = Disk::new();
+    let db = disk.db();
     let register = || {
         YoClient::register_username_db(
             app(),
-            disk.db(),
+            db.clone(),
             vec![7; 32],
             Some(Process::new(&disk)),
             name.clone(),
@@ -1587,9 +1766,11 @@ fn the_app_layer_registers_past_the_device_limit_in_place_of_a_chosen_device() {
         other => panic!("{:?}", other.map(|_| ())),
     };
     assert_eq!(devices.len(), 16);
-    let last =
-        YoClient::register_replacing_db(app(), disk.db(), vec![7; 32], Some(Process::new(&disk)), secret.clone(), 1)
-            .unwrap();
+    assert!(!db.has_state().unwrap(), "refused: nothing of it is left for a later start");
+    let turn = || Some(Process::new(&disk) as Arc<dyn yo::StateLock>);
+    let replacing = |db, n| YoClient::register_replacing_db(app(), db, vec![7; 32], turn(), secret.clone(), n);
+    assert!(matches!(replacing(disk.db(), 1), Err(yo::YoError::State)), "not after a restart: the page is gone too");
+    let last = replacing(db.clone(), 1).unwrap();
     assert_eq!(last.user_id(), first.user_id());
     assert!(matches!(first.sync(0), Err(yo::YoError::Replaced)));
     assert_eq!(last.own_devices().unwrap().len(), 16);
@@ -1684,6 +1865,661 @@ fn the_app_layer_links_by_a_v2_code_into_the_vault() {
     assert!(new.has_vault());
     old.vault_sync().unwrap();
     assert_eq!(old.own_devices().unwrap().len(), 2);
+}
+
+/// What the app asks before it writes a recovery key's door: whether this very key is the door already (its save's answer
+/// was lost), or another key's, set by another phone meanwhile, is there. Both only once the vault is read anew.
+#[test]
+fn a_recovery_keys_door_is_known_as_this_keys_or_anothers() {
+    let mut config = oy_hub::config::Config::for_tests();
+    config.yo_mut().vault = true;
+    config.yo_mut().add_devices = true;
+    config.yo_mut().vault_enforce = true;
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    yo::set_vault_scope("127.0.0.1".into(), "yo".into()).unwrap();
+    let app = || Arc::new(App(Http::new(hub.url())));
+    let one = client(&hub, &username(random_u64() % 1_000_000_000), "ONE", Disk::new());
+    assert!(matches!(one.migrate_to_vault(None).unwrap(), yo::YoMigrated::Made { .. }));
+    one.add_passkey_door(vec![4; 32], vec![1; 16], "Passkey 1".into()).unwrap();
+    let passkey = yo::YoDoorSecret::Passkey { prf: vec![4; 32] };
+    let two =
+        YoClient::register_through_door_db(app(), Disk::new().db(), vec![7; 32], None, passkey, 0, "".into()).unwrap();
+    let (theirs, mine) = (yo_tests::backup::recovery_key([8; 16]), yo_tests::backup::recovery_key([9; 16]));
+    let door = |c: &YoClient| c.vault_doors().iter().any(|d| d.kind == 1);
+    two.set_recovery_key_door(theirs.clone()).unwrap();
+    assert!(two.recovery_key_door_current(theirs.clone()) && !two.recovery_key_door_current(mine.clone()));
+    assert!(!door(&one), "not read yet");
+    one.vault_sync().unwrap();
+    assert!(door(&one) && one.recovery_key_door_current(theirs) && !one.recovery_key_door_current(mine));
+}
+
+/// A passkey of before the vault, in the dry run: the move takes the recovery key alone and leaves the backup of before
+/// as it is, so that passkey still opens the account. Asked once, it becomes a door of the vault and opens that too. The
+/// recovery key's door comes unconfirmed; the key typed is known as its own, and no other.
+#[test]
+fn a_passkey_of_before_opens_the_account_after_the_move_and_becomes_a_door() {
+    let mut config = oy_hub::config::Config::for_tests();
+    config.yo_mut().vault = true;
+    config.yo_mut().add_devices = true;
+    config.yo_mut().vault_enforce = false;
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    yo::set_vault_scope("127.0.0.1".into(), "yo".into()).unwrap();
+    let app = || Arc::new(App(Http::new(hub.url())));
+    let name = username(random_u64() % 1_000_000_000);
+    let phone = client(&hub, &name, "OLD", Disk::new());
+    let user = hex(&phone.user_id());
+    let (prf, key) = (vec![2; 32], yo_tests::backup::recovery_key([3; 16]));
+    phone.put_backup(b"{}".to_vec(), key.clone(), yo::YoPasskeyDoor::New { prf: prf.clone() }).unwrap();
+    phone.set_vault_mode(yo::vault_mode(app()).unwrap()).unwrap();
+    assert!(matches!(phone.migrate_to_vault(Some(key.clone())).unwrap(), yo::YoMigrated::Made { .. }));
+    phone.keychain_door_saved().unwrap();
+    phone.vault_sync().unwrap();
+
+    let door = |kind: u8| phone.vault_doors().into_iter().find(|d| d.kind == kind);
+    assert!(door(2).is_none(), "the vault knows nothing of it");
+    assert!(!door(1).unwrap().confirmed, "nobody said that someone has it");
+    assert!(phone.recovery_key_door_current(key.clone()));
+    assert!(!phone.recovery_key_door_current(yo_tests::backup::recovery_key([4; 16])));
+    let through = |prf: &[u8]| {
+        let door = yo::YoDoorSecret::Passkey { prf: prf.to_vec() };
+        YoClient::register_through_door_db(app(), Disk::new().db(), vec![7; 32], None, door, 0, "".into())
+    };
+    assert!(matches!(through(&prf), Err(yo::YoError::NotOnYo)), "no door: the app asks the backup of before");
+    let old_way = |prf: &[u8]| {
+        yo::open_backup(app(), Some(user.clone()), yo::YoDoor::Passkey { prf: prf.to_vec() }).unwrap().is_some()
+    };
+    assert!(old_way(&prf), "which it still opens");
+
+    // A new recovery key and another passkey touch only the vault.
+    phone.confirm_door(1).unwrap();
+    assert!(door(1).unwrap().confirmed);
+    phone.set_recovery_key_door(yo_tests::backup::recovery_key([4; 16])).unwrap();
+    assert!(!door(1).unwrap().confirmed && !phone.recovery_key_door_current(key), "another key");
+    phone.add_passkey_door(vec![9; 32], vec![9; 16], "Passkey 1".into()).unwrap();
+    assert!(old_way(&prf) && !old_way(&[9; 32]));
+
+    // The account key it opens signs in, and the passkey itself is a door once it was asked.
+    phone.add_passkey_door(prf.clone(), vec![1; 16], "Passkey 2".into()).unwrap();
+    let new = through(&prf).unwrap();
+    assert!(new.has_vault() && new.user_id() == phone.user_id());
+}
+
+/// "New Device Linked" is said once it is true (`device_joined`): not at the approving tap, not when the new device is
+/// refused past the limit, and once a device, whether the asking or `DeviceAdded` finds it first.
+#[test]
+fn a_linked_device_is_told_of_once_it_is_one() {
+    let config = {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c
+    };
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let app = || Arc::new(App(Http::new(hub.url())));
+    let name = username(random_u64() % 1_000_000_000);
+    let old = client(&hub, &name, "OLD", Disk::new());
+    let secret = old.account_secret();
+    let join = |disk: &Arc<Disk>| {
+        register_on(app(), disk.clone(), vec![7; 32], name.clone(), Some(secret.clone()), None, None, 0, "".into())
+    };
+    let approve = || {
+        let request = yo::link_start(app()).unwrap();
+        old.link_approve(yo::link_offer(request.text.clone()).unwrap()).unwrap();
+        yo::link_wait(app(), request, 5).unwrap().expect("the bundle");
+    };
+    approve();
+    assert!(!old.device_joined().unwrap(), "approved, not there yet");
+    join(&Disk::new()).unwrap();
+    assert!(old.device_joined().unwrap(), "there now");
+    assert!(!old.device_joined().unwrap(), "told once: dismissed, it stays away");
+    for _ in 3..=16 {
+        join(&Disk::new()).unwrap();
+    }
+    assert!(old.device_joined().unwrap());
+    // The account is full: the new device is refused, and the old one says nothing.
+    approve();
+    let disk = Disk::new();
+    let refused = disk.db();
+    let full = YoClient::register_username_db(
+        app(),
+        refused.clone(),
+        vec![7; 32],
+        None,
+        name.clone(),
+        Some(secret.clone()),
+        None,
+        None,
+        None,
+        0,
+        String::new(),
+        None,
+    );
+    assert!(matches!(full, Err(yo::YoError::DeviceLimit { .. })));
+    assert!(!old.device_joined().unwrap(), "refused: no device linked");
+    // In place of another one it has that one's number, and is a new device all the same.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    YoClient::register_replacing_db(app(), refused, vec![7; 32], None, secret.clone(), 2).unwrap();
+    assert!(old.device_joined().unwrap(), "\"Remove and Link\"");
+}
+
+/// The connection goes with the registration: before it reached the hub, or after (its answer is lost).
+struct Cut {
+    app: App,
+    arrives: bool,
+    cut: std::sync::atomic::AtomicBool,
+}
+
+impl HttpTransport for Cut {
+    fn opened(&self, _: String, _: String, _: u16) {}
+
+    fn request(&self, method: String, path: String, headers: Vec<yo::Header>, body: Vec<u8>) -> HttpResult {
+        use std::sync::atomic::Ordering::Relaxed;
+        let lost = || HttpResult { status: 0, body: Vec::new(), error: Some("cut".into()), headers: Vec::new() };
+        if self.cut.load(Relaxed) {
+            return lost();
+        }
+        if method == "POST" && path.starts_with("/v1/register") {
+            self.cut.store(true, Relaxed);
+            if self.arrives {
+                assert_eq!(self.app.request(method, path, headers, body).status, 200);
+            }
+            return lost();
+        }
+        self.app.request(method, path, headers, body)
+    }
+}
+
+/// What a registration that did not come through leaves, and what the next start and Cancel make of it. A link or a
+/// sign-in the hub never took goes at the next start, whoever left it (a build of before too: nothing marks it); one it
+/// took is finished; a new account's is finished either way, or its name would be lost. Cancel takes the device out at
+/// the hub if it got there, and never one that is signed in.
+#[test]
+fn a_registration_without_its_answer_is_finished_or_goes() {
+    let config = {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c
+    };
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let app = || Arc::new(App(Http::new(hub.url())));
+    let cut = |arrives, disk: &Arc<Disk>, name: &str, secret: &Option<Vec<u8>>| {
+        let line = Arc::new(Cut { app: App(Http::new(hub.url())), arrives, cut: Default::default() });
+        let made = register_on(line, disk.clone(), vec![7; 32], name.into(), secret.clone(), None, None, 0, "".into());
+        assert!(matches!(made, Err(yo::YoError::Network { .. })), "{:?}", made.map(|_| ()));
+        assert!(disk.db().has_state().unwrap(), "saved before it left");
+    };
+    let n = random_u64() % 1_000_000_000;
+    // A new account, its name kept by the app under a secret of its own (`NewAccountKey`) or not.
+    for (i, arrives) in [(0, false), (1, true)] {
+        for secret in [None, Some(vec![i as u8 + 1; 32])] {
+            let (disk, name) = (Disk::new(), username(n + 2 * i + u64::from(secret.is_some())));
+            cut(arrives, &disk, &name, &secret);
+            let offline = reopen(Arc::new(App(Http::new("http://127.0.0.1:9".into()))), disk.clone(), vec![7; 32]);
+            assert!(matches!(offline, Err(yo::YoError::Network { .. })), "offline nothing is decided");
+            let mine = reopen(app(), disk, vec![7; 32]).unwrap();
+            assert_eq!(mine.username().as_deref(), Some(name.as_str()), "the name is not lost");
+            assert_eq!(mine.own_devices().unwrap().len(), 1);
+        }
+    }
+    let name = username(n + 9);
+    let first = Disk::new();
+    let old = client(&hub, &name, "OLD", first.clone());
+    let secret = Some(old.account_secret());
+    let devices = || old.own_devices().unwrap().len();
+    // A link the hub never took: it goes.
+    let lost = Disk::new();
+    cut(false, &lost, &name, &secret);
+    assert!(matches!(reopen(app(), lost.clone(), vec![7; 32]), Err(yo::YoError::State)));
+    assert!(!lost.db().has_state().unwrap());
+    assert_eq!(devices(), 1, "no start links a device by itself");
+    // One it took: the device is there and is this one.
+    let taken = Disk::new();
+    cut(true, &taken, &name, &secret);
+    assert_eq!(devices(), 2);
+    let second = reopen(app(), taken.clone(), vec![7; 32]).unwrap();
+    assert_eq!((second.user_id(), devices()), (old.user_id(), 2));
+    // Cancelled instead: gone here at once, and at the hub.
+    let given_up = Disk::new();
+    cut(true, &given_up, &name, &secret);
+    assert_eq!(devices(), 3);
+    let give_up = |disk: &Arc<Disk>| disk.db().give_up_registration(app(), vec![7; 32]).unwrap();
+    let left = give_up(&given_up).expect("a registration to give up");
+    assert!(!given_up.db().has_state().unwrap(), "before the hub is asked");
+    assert!(left.leave().unwrap());
+    assert_eq!(devices(), 2, "no empty device stays");
+    // Cancelled before the hub had it: nothing to take out.
+    cut(false, &given_up, &name, &secret);
+    assert!(!give_up(&given_up).unwrap().leave().unwrap());
+    // Signed in: never touched.
+    for disk in [&first, &taken] {
+        assert!(give_up(disk).is_none() && disk.db().has_state().unwrap());
+    }
+    assert_eq!(devices(), 2);
+}
+
+/// The same bundle again after a lost answer, into the vault: the registration goes on. The hub took its admit token
+/// already, so another one with it would be refused for good, and leave a device nobody has.
+#[test]
+fn a_v2_link_goes_on_after_a_lost_answer() {
+    let config = {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c.yo_mut().vault = true;
+        c.yo_mut().vault_enforce = true;
+        c
+    };
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let app = || Arc::new(App(Http::new(hub.url())));
+    yo::set_vault_scope("127.0.0.1".into(), "yo".into()).unwrap();
+    let old = client(&hub, &username(random_u64() % 1_000_000_000), "OLD", Disk::new());
+    old.migrate_to_vault(None).unwrap();
+    for (arrives, devices) in [(true, 2), (false, 3)] {
+        let request = yo::link_start(app()).unwrap();
+        old.link_approve(yo::link_offer(request.text.clone()).unwrap()).unwrap();
+        let linked = yo::link_wait(app(), request, 5).unwrap().expect("the bundle");
+        let vault = linked.vault.as_ref().unwrap();
+        let bundle = || yo::YoLinked {
+            username: linked.username.clone(),
+            account_secret: linked.account_secret.clone(),
+            legacy_storage_key: linked.legacy_storage_key.clone(),
+            vault: Some(yo::YoLinkedVault {
+                user_id: vault.user_id.clone(),
+                vault_key: vault.vault_key.clone(),
+                admit: vault.admit.clone(),
+                mailbox_seed: vault.mailbox_seed.clone(),
+            }),
+        };
+        let disk = Disk::new();
+        let db = disk.db();
+        let link = |line: Arc<dyn HttpTransport>| {
+            YoClient::register_linked_db(line, db.clone(), vec![7; 32], None, bundle(), 0, String::new())
+        };
+        let lost = link(Arc::new(Cut { app: App(Http::new(hub.url())), arrives, cut: Default::default() }));
+        assert!(matches!(lost, Err(yo::YoError::Network { .. })), "{:?}", lost.map(|_| ()));
+        let new = link(app()).unwrap();
+        for _ in 0..2 {
+            new.vault_sync().unwrap();
+            old.vault_sync().unwrap();
+        }
+        assert_eq!(new.user_id(), old.user_id());
+        assert!(new.has_vault(), "arrives: {arrives}");
+        assert_eq!(old.own_devices().unwrap().len(), devices, "one device a link");
+    }
+}
+
+/// An iPhone's main thread, which never gets the turn.
+struct NoTurn;
+impl yo::StateLock for NoTurn {
+    fn doing(&self, _: String) {}
+
+    fn lock(&self) -> Result<(), yo::YoError> {
+        Err(yo::YoError::State)
+    }
+    fn held(&self) -> bool {
+        false
+    }
+    fn unlock(&self, _: bool) {}
+}
+
+/// The vault is known also where no turn is to be had, after a restart and on a phone that came through a door: a read
+/// that failed was "no vault", and the account key went into the synced item.
+#[test]
+fn the_vault_is_known_without_the_turn() {
+    let mut c = oy_hub::config::Config::for_tests();
+    c.yo_mut().add_devices = true;
+    c.yo_mut().vault = true;
+    c.yo_mut().vault_enforce = true;
+    let hub = TestHub::start_with(c, "127.0.0.1:0");
+    let app = || Arc::new(App(Http::new(hub.url())));
+    yo::set_vault_scope("127.0.0.1".into(), "yo".into()).unwrap();
+    let disk = Disk::new();
+    let a = client(&hub, &username(random_u64() % 1_000_000_000), "A", disk.clone());
+    a.set_vault_mode(yo::vault_mode(app()).unwrap()).unwrap();
+    let yo::YoMigrated::Made { keychain } = a.migrate_to_vault(None).unwrap() else { panic!("the vault made") };
+    a.keychain_door_saved().unwrap();
+    a.vault_sync().unwrap();
+    drop(a);
+    let known = |disk: &Arc<Disk>, door: &[u8]| {
+        disk.thaw();
+        let main = YoClient::open_db(app(), disk.db(), vec![7; 32], false, Some(Arc::new(NoTurn))).unwrap();
+        assert!(main.set_vault_mode(yo::YoVaultMode::Enforced).is_err(), "no turn here");
+        assert!(main.in_vault() && main.vault_enforced() && main.has_vault());
+        assert!(main.keychain_door_current(door.to_vec()) && !main.vault_doors().is_empty());
+        assert!(!matches!(main.backup_status(true), yo::YoBackupStatus::None));
+        main.close();
+        assert!(main.in_vault(), "nor by a closed client");
+    };
+    known(&disk, &keychain);
+    let phone = Disk::new();
+    let door = yo::YoDoorSecret::Keychain { secret: keychain.clone() };
+    drop(YoClient::register_through_door_db(app(), phone.db(), vec![7; 32], None, door, 0, String::new()).unwrap());
+    known(&phone, &keychain);
+}
+
+/// A sign-in through a door that breaks off after the hub took the device (a slow hub: the vault's answer does not come
+/// in time). The next try goes on with that device: no place of the account is used up by the tries, and what another
+/// device wrote into the vault meanwhile stays. The hub took the device out since: a new one, as for a first try.
+#[test]
+fn a_sign_in_that_broke_off_goes_on_with_its_device() {
+    yo::set_vault_scope("127.0.0.1".into(), "yo".into()).unwrap();
+    let mut c = oy_hub::config::Config::for_tests();
+    c.yo_mut().add_devices = true;
+    c.yo_mut().vault = true;
+    c.yo_mut().vault_enforce = true;
+    let hub = TestHub::start_with(c, "127.0.0.1:0");
+    let old = client(&hub, &username(random_u64() % 1_000_000_000), "OLD", Disk::new());
+    old.set_vault_mode(yo::vault_mode(Arc::new(App(Http::new(hub.url())))).unwrap()).unwrap();
+    old.migrate_to_vault(None).unwrap();
+    let key = old.new_vault_recovery_key().unwrap();
+    let devices = || old.own_devices().unwrap().len();
+    let through = |http: &Arc<Http>, disk: &Arc<Disk>| {
+        let door = yo::YoDoorSecret::RecoveryKey { key: key.clone() };
+        YoClient::register_through_door_db(
+            Arc::new(App(http.clone())),
+            disk.db(),
+            vec![7; 32],
+            None,
+            door,
+            0,
+            String::new(),
+        )
+    };
+    let broken_off = |http: &Arc<Http>, disk: &Arc<Disk>, fault: yo_tests::Fault| {
+        http.fault(oyip::net::vault::VAULT, fault);
+        assert!(through(http, disk).is_err());
+        assert!(http.faults.lock().unwrap().is_empty(), "it broke off at the vault");
+    };
+    use yo_tests::Fault::{Answer, LoseAnswer};
+
+    let (http, disk) = (Http::new(hub.url()), Disk::new());
+    assert_eq!(devices(), 1);
+    for _ in 0..3 {
+        broken_off(&http, &disk, Answer(503));
+        assert_eq!(devices(), 2, "one device, however often it is tried");
+    }
+    broken_off(&http, &disk, LoseAnswer);
+    let new = through(&http, &disk).unwrap();
+    assert_eq!((devices(), new.user_id()), (2, old.user_id()));
+    assert!(new.has_vault() && new.in_vault() && new.vault_enforced());
+    new.vault_sync().unwrap();
+    old.vault_sync().unwrap();
+    new.renew_keychain_door().expect("it has its place in the vault");
+
+    // A sibling wrote the vault between the tries: never written over with what this device read before.
+    old.vault_sync().unwrap();
+    let (http, disk) = (Http::new(hub.url()), Disk::new());
+    broken_off(&http, &disk, Answer(503));
+    old.add_passkey_door(vec![5; 32], vec![6; 16], "MEANWHILE".into()).unwrap();
+    let third = through(&http, &disk).unwrap();
+    let named = |c: &YoClient| c.vault_doors().iter().any(|d| d.name.as_deref() == Some("MEANWHILE"));
+    assert!(named(&third), "read anew");
+    old.vault_sync().unwrap();
+    assert!(named(&old), "still there");
+
+    // Taken out at the hub meanwhile, also after a try that could not even ask for it: what is kept stays a registration
+    // the hub answered, which nothing else (a link from another device) takes for one to send again.
+    let (http, disk) = (Http::new(hub.url()), Disk::new());
+    let before = devices();
+    broken_off(&http, &disk, Answer(503));
+    http.fault(oyip::net::api::LOOKUP, Answer(503));
+    assert!(through(&http, &disk).is_err());
+    assert!(http.faults.lock().unwrap().is_empty(), "it broke off as the device was looked for");
+    let answered = disk.db().registered().unwrap();
+    let number = old.own_devices().unwrap().iter().map(|d| d.number).max().unwrap();
+    old.remove_device(number).unwrap();
+    assert_eq!(devices(), before);
+    let again = through(&http, &disk).map(|_| ()).map_err(|e| e.to_string());
+    assert_eq!((answered, again), (true, Ok(())));
+    assert_eq!(devices(), before + 1);
+}
+
+/// What a device knows by itself of its account's vault, for the synced keychain item: linked into one, also with the
+/// answer lost, the app started again and no hub in reach. An account without a vault, and one in the dry run, never.
+#[test]
+fn a_device_linked_into_a_vault_knows_it_after_a_lost_answer() {
+    yo::set_vault_scope("127.0.0.1".into(), "yo".into()).unwrap();
+    for (vault, enforce) in [(false, false), (true, false), (true, true)] {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c.yo_mut().vault = vault;
+        c.yo_mut().vault_enforce = enforce;
+        let hub = TestHub::start_with(c, "127.0.0.1:0");
+        let app = || Arc::new(App(Http::new(hub.url())));
+        let away = || Arc::new(Cut { app: App(Http::new(hub.url())), arrives: false, cut: true.into() });
+        let old_disk = Disk::new();
+        let old = client(&hub, &username(random_u64() % 1_000_000_000), "OLD", old_disk.clone());
+        assert!(!old.in_vault(), "a new account: its key goes in at once");
+        old.set_vault_mode(yo::vault_mode(app()).unwrap()).unwrap();
+        old.migrate_to_vault(None).unwrap();
+        assert_eq!((old.has_vault(), old.in_vault()), (vault, enforce));
+        drop(old);
+        let old = reopen(app(), old_disk, vec![7; 32]).unwrap();
+        assert_eq!(old.in_vault(), enforce, "off once, off for good");
+        let request = yo::link_start(app()).unwrap();
+        old.link_approve(yo::link_offer(request.text.clone()).unwrap()).unwrap();
+        let linked = yo::link_wait(app(), request, 5).unwrap().expect("the bundle");
+        assert_eq!(linked.vault.is_some(), enforce, "the hub hands out the vault's links only then");
+        if !enforce {
+            // As before: the item of before stays the account's, whoever writes it, and opens it.
+            let name = linked.username.clone();
+            let secret = Some(linked.account_secret.clone());
+            let new = register_on(app(), Disk::new(), vec![7; 32], name, secret, None, None, 0, String::new()).unwrap();
+            new.set_vault_mode(yo::vault_mode(app()).unwrap()).unwrap();
+            new.vault_sync().unwrap();
+            assert!(!new.in_vault(), "it writes its key, the account's");
+            assert_eq!((new.user_id(), new.account_secret()), (old.user_id(), old.account_secret()));
+            continue;
+        }
+        let disk = Disk::new();
+        let line = Arc::new(Cut { app: App(Http::new(hub.url())), arrives: true, cut: Default::default() });
+        assert!(YoClient::register_linked_db(line, disk.db(), vec![7; 32], None, linked, 0, String::new()).is_err());
+        let new = reopen(app(), disk.clone(), vec![7; 32]).unwrap();
+        assert!(!new.has_vault() && !new.vault_enforced(), "it holds nothing of the vault yet");
+        assert!(new.in_vault());
+        drop(new);
+        assert!(reopen(away(), disk, vec![7; 32]).unwrap().in_vault(), "started again without the hub");
+    }
+}
+
+/// The app killed after the lost answer (a watch): its next start finishes the link without the bundle's vault key. It
+/// comes into the vault by the `vault_sync` of each start, which must not ask first whether it has one.
+#[test]
+fn a_v2_link_finished_at_a_start_comes_into_the_vault_later() {
+    let config = {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c.yo_mut().vault = true;
+        c.yo_mut().vault_enforce = true;
+        c
+    };
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let app = || Arc::new(App(Http::new(hub.url())));
+    yo::set_vault_scope("127.0.0.1".into(), "yo".into()).unwrap();
+    let old = client(&hub, &username(random_u64() % 1_000_000_000), "OLD", Disk::new());
+    old.migrate_to_vault(None).unwrap();
+    let request = yo::link_start(app()).unwrap();
+    old.link_approve(yo::link_offer(request.text.clone()).unwrap()).unwrap();
+    let linked = yo::link_wait(app(), request, 5).unwrap().expect("the bundle");
+    let disk = Disk::new();
+    let line = Arc::new(Cut { app: App(Http::new(hub.url())), arrives: true, cut: Default::default() });
+    assert!(YoClient::register_linked_db(line, disk.db(), vec![7; 32], None, linked, 0, String::new()).is_err());
+    let start = || reopen(app(), disk.clone(), vec![7; 32]).unwrap();
+    let watch = start();
+    assert!(!watch.has_vault(), "the bundle is gone, the vault key with it");
+    watch.vault_sync().unwrap();
+    assert!(!watch.has_vault(), "offered, nobody let it in yet");
+    drop(watch);
+    old.vault_sync().unwrap();
+    let watch = start();
+    watch.vault_sync().unwrap();
+    assert!(watch.has_vault());
+}
+
+/// An opening that cannot ask decides nothing: offline, or a hub that answers `429` or `5xx` to either question, leaves
+/// a link and a new account alike as they are, sends no registration, and says so; the next one goes on.
+#[test]
+fn an_opening_without_the_hubs_answer_leaves_a_registration_as_it_is() {
+    let config = {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c
+    };
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let n = random_u64() % 1_000_000_000;
+    let (name, fresh) = (username(n), username(n + 1));
+    let old = client(&hub, &name, "OLD", Disk::new());
+    for (name, secret) in [(&name, Some(old.account_secret())), (&fresh, None)] {
+        let disk = Disk::new();
+        let line = Arc::new(Cut { app: App(Http::new(hub.url())), arrives: false, cut: Default::default() });
+        let made = register_on(line, disk.clone(), vec![7; 32], name.clone(), secret, None, None, 0, "".into());
+        assert!(matches!(made, Err(yo::YoError::Network { .. })));
+        let offline = reopen(Arc::new(App(Http::new("http://127.0.0.1:9".into()))), disk.clone(), vec![7; 32]);
+        let offline = offline.map(|_| ()).unwrap_err();
+        assert!(matches!(offline, yo::YoError::Network { .. }) && yo::retry_later(&offline), "{offline:?}");
+        for question in ["/v1/devices", "/v1/username"] {
+            for status in [429, 500, 503] {
+                let http = Http::new(hub.url());
+                http.fault(question, yo_tests::Fault::Answer(status));
+                let error = reopen(Arc::new(App(http.clone())), disk.clone(), vec![7; 32]).map(|_| ()).unwrap_err();
+                assert!(matches!(error, yo::YoError::Refused { status: s } if s == status), "{question}: {error:?}");
+                assert!(yo::retry_later(&error));
+                let sent = http.sent.lock().unwrap();
+                assert!(!sent.iter().any(|(_, path, _)| path.starts_with("/v1/register")), "{question} {status}");
+                assert!(disk.db().has_state().unwrap(), "{question} {status}: nothing is discarded");
+            }
+        }
+        let later = reopen(Arc::new(App(Http::new(hub.url()))), disk.clone(), vec![7; 32]);
+        match name == &fresh {
+            true => assert_eq!(later.unwrap().username().as_deref(), Some(fresh.as_str())),
+            false => assert!(matches!(later, Err(yo::YoError::State)) && !disk.db().has_state().unwrap()),
+        }
+    }
+    assert_eq!(old.own_devices().unwrap().len(), 1);
+}
+
+/// A full account (`DeviceLimit`) leaves nothing a later start could finish, however the device came: the page that can
+/// choose a device to go has it in memory (`register_replacing_db`).
+#[test]
+fn a_refused_link_is_not_finished_by_the_next_start() {
+    let config = {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c
+    };
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let app = || Arc::new(App(Http::new(hub.url())));
+    let name = username(random_u64() % 1_000_000_000);
+    let old = client(&hub, &name, "OLD", Disk::new());
+    let secret = old.account_secret();
+    let join = |disk: &Arc<Disk>| {
+        register_on(app(), disk.clone(), vec![7; 32], name.clone(), Some(secret.clone()), None, None, 0, "".into())
+    };
+    // Its request lost, and by the next start the account is full.
+    let late = Disk::new();
+    let line = Arc::new(Cut { app: App(Http::new(hub.url())), arrives: false, cut: Default::default() });
+    let made =
+        register_on(line, late.clone(), vec![7; 32], name.clone(), Some(secret.clone()), None, None, 0, "".into());
+    assert!(matches!(made, Err(yo::YoError::Network { .. })));
+    for _ in 2..=16 {
+        join(&Disk::new()).unwrap();
+    }
+    let refused = Disk::new();
+    assert!(matches!(join(&refused), Err(yo::YoError::DeviceLimit { .. })));
+    assert!(matches!(join(&late), Err(yo::YoError::DeviceLimit { .. })), "tried again by the person");
+    for disk in [&refused, &late] {
+        assert!(!disk.db().has_state().unwrap(), "nothing for the next start to finish");
+        assert!(matches!(reopen(app(), disk.clone(), vec![7; 32]), Err(yo::YoError::State)));
+    }
+    assert_eq!(old.own_devices().unwrap().len(), 16, "nothing of them at the hub");
+}
+
+/// The approving app was killed before the new device was there: `DeviceAdded` tells it all the same, also of a watch
+/// or a CLI, which only sync (no `maintenance` of theirs).
+#[test]
+fn a_device_that_only_syncs_is_told_of_after_a_restart() {
+    let config = {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c
+    };
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let app = || Arc::new(App(Http::new(hub.url())));
+    let name = username(random_u64() % 1_000_000_000);
+    let disk = Disk::new();
+    let old = client(&hub, &name, "OLD", disk.clone());
+    old.maintenance().unwrap();
+    let secret = Some(old.account_secret());
+    old.close();
+    let watch = register_on(app(), Disk::new(), vec![7; 32], name, secret, None, None, 0, "".into()).unwrap();
+    watch.sync(0).unwrap();
+    let old = reopen(app(), disk, vec![7; 32]).unwrap();
+    let mut events = old.sync(0).unwrap();
+    events.extend(old.maintenance().unwrap());
+    assert!(events.iter().any(|e| matches!(e, YoEvent::DeviceAdded { .. })), "told of it");
+    assert!(old.device_joined().unwrap());
+}
+
+/// A linked device shows the account's services as the old one does: "/" and the name, without asking the hub about
+/// every friend. A friend added by its id alone has the name its connection keeps.
+#[test]
+fn a_linked_device_knows_the_services_among_its_friends() {
+    let config = {
+        let mut c = oy_hub::config::Config::for_tests();
+        c.yo_mut().add_devices = true;
+        c
+    };
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let app = || Arc::new(App(Http::new(hub.url())));
+    let n = random_u64() % 1_000_000_000;
+    let service = |name: &str| {
+        let push = yo_core::Push { platform: 0, token: Vec::new().into() };
+        let mut bot = yo_core::Client::register_username(Http::new(hub.url()), name, None, None, push).unwrap();
+        bot.set_bot(true).unwrap();
+        bot
+    };
+    let (lights, gpt, anna) = (format!("Lights{n}"), format!("GPT{n}"), format!("Anna{n}"));
+    let (a, b, c) = (service(&lights), service(&gpt), client(&hub, &anna, "ANNA", Disk::new()));
+    let (a, b) = (a.user_id().to_string(), b.user_id().to_string());
+    let old = client(&hub, &username(n), "OLD", Disk::new());
+    for name in [&lights, &anna] {
+        let who = old.whois(name.clone()).unwrap().expect("on Yo");
+        old.set_friend(who.user, Some(name.clone()), None).unwrap();
+    }
+    // Connected with another service: the connection alone says that it is one, and its name.
+    old.connect_service(gpt.clone(), oyip::b64(&[9; 32])).unwrap();
+    old.set_friend(b.clone(), None, None).unwrap();
+    old.write_storage().unwrap();
+    old.maintenance().unwrap();
+
+    let secret = Some(old.account_secret());
+    let new = register_on(app(), Disk::new(), vec![7; 32], username(n), secret, None, None, 0, "".into()).unwrap();
+    new.maintenance().unwrap();
+    for (device, friends) in
+        [("old", old.friends()), ("new", new.friends()), ("page", new.friends_page(None, 9).unwrap().friends)]
+    {
+        let of = |user: String| friends.iter().find(|f| f.user == user).unwrap_or_else(|| panic!("{device}"));
+        assert!(of(a.clone()).bot, "{device}: a service by its lookup");
+        assert!(of(b.clone()).bot, "{device}: a service by its connection");
+        assert_eq!(of(b.clone()).name.as_deref(), Some(gpt.as_str()), "{device}");
+        assert!(!of(c.user_id()).bot, "{device}: a person");
+    }
+    // A contact this device could not look up: only the storage says that it is a service.
+    let mut bot = service(&format!("Ben{n}"));
+    let ben = bot.user_id().to_string();
+    old.whois(format!("Ben{n}")).unwrap().expect("on Yo");
+    old.set_friend(ben.clone(), None, None).unwrap();
+    old.write_storage().unwrap();
+    old.maintenance().unwrap();
+    let http = Http::new(hub.url());
+    (0..99).for_each(|_| http.fault("/v1/lookup", yo_tests::Fault::Answer(503)));
+    let (line, secret) = (Arc::new(App(http)), Some(old.account_secret()));
+    let new = register_on(line, Disk::new(), vec![7; 32], username(n), secret, None, None, 0, "".into()).unwrap();
+    bot.send_yo(&new.user_id()).unwrap();
+    new.sync(0).unwrap();
+    let _ = new.maintenance(); // ends at a lookup, the storage read before it
+    assert!(new.contacts().iter().find(|c| c.user == ben).expect("a contact").bot, "the list");
+    assert!(new.contact(ben.clone()).unwrap().expect("a contact").bot, "one");
+    let page = new.contacts_page(None, 9).unwrap().contacts;
+    assert!(page.iter().find(|c| c.user == ben).expect("a contact").bot, "a page");
 }
 
 /// Sign-out's "stop waking this phone" (`YoClient::push_off`, `push_off_parked`): unconfirmed offline, the state kept
@@ -1886,4 +2722,690 @@ fn nse_memory_with_many_contacts() {
         }
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+/// A Yo the core took and the hub did not: `send` succeeds, `send_waits` says it waits, to a friend however named and to
+/// a group nobody of got it yet; none once the hub has it.
+#[test]
+fn a_yo_the_hub_does_not_have_yet_waits_and_is_not_sent() {
+    use yo::SendTarget;
+    let hub = TestHub::start();
+    let n = random_u64() % 1_000_000_000;
+    let (pa, pb, pc) = (username(n), username(n + 1), username(n + 2));
+    let http = Http::new(hub.url());
+    let a = shared_client(Arc::new(App(http.clone())), &Disk::new(), &pa, Some("ALICE"));
+    let b = client(&hub, &pb, "BOB", Disk::new());
+    let c = client(&hub, &pc, "CAROL", Disk::new());
+    let to = |id: &str| SendTarget::Contact { id: id.to_owned() };
+    for (other, name) in [(&b, &pb), (&c, &pc)] {
+        a.send(to(name), MessageKind::Yo).unwrap();
+        assert!(a.send_waits(to(&other.user_id())).is_none(), "the hub has it");
+        drain(other);
+        other.accept(a.user_id()).unwrap();
+    }
+    let id = a.create_group("FAMILY".into(), vec![b.user_id(), c.user_id()]).unwrap().id;
+    let group = || SendTarget::Group { id: id.clone() };
+    drain(&a);
+    a.send(group(), MessageKind::Yo).unwrap();
+    a.deliver().unwrap();
+    assert!(a.send_waits(group()).is_none());
+
+    *http.base.write().unwrap() = "http://127.0.0.1:9".into();
+    a.send(to(&b.user_id()), MessageKind::Yo).expect("the core has it");
+    let wait = a.send_waits(to(&b.user_id())).expect("the hub does not");
+    assert!(wait.queued && wait.text == yo_ui::Text::WaitingToSend);
+    assert!(a.send_waits(to(&pb)).is_some(), "by its name too");
+    assert!(a.send_waits(to(&c.user_id())).is_none(), "nothing to C");
+    assert!(a.send_waits(group()).is_none(), "nor to the group");
+    a.send(group(), MessageKind::Yo).unwrap();
+    assert!(a.send_waits(group()).is_some(), "nobody in it has it");
+
+    *http.base.write().unwrap() = hub.url();
+    // B's inbox takes nothing yet, C's does: the group's reached someone.
+    let deliver = |user: &str| oyip::net::api::deliver_path(&yo_tests::user_id(user));
+    for _ in 0..4 {
+        http.fault(&deliver(&b.user_id()), yo_tests::Fault::Answer(507));
+    }
+    a.deliver().unwrap();
+    assert!(a.send_waits(to(&b.user_id())).is_some());
+    assert!(a.send_waits(group()).is_none(), "C has it");
+}
+
+/// Where the outbox cannot be read (iOS took the access back just after a send), nobody says "Sent".
+#[test]
+fn a_send_waits_where_nobody_can_know() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Door(AtomicBool);
+    impl yo::StateAccess for Door {
+        fn begin(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn end(&self) {}
+    }
+    let hub = TestHub::start();
+    let (disk, open) = (Disk::new(), Arc::new(Door(AtomicBool::new(true))));
+    let b = client(&hub, &username(random_u64() % 1_000_000_000), "BOB", Disk::new());
+    let db = disk.db();
+    db.set_access(open.clone());
+    let a = YoClient::register_username_db(
+        Arc::new(App(Http::new(hub.url()))),
+        db,
+        vec![7; 32],
+        Some(Process::new(&disk)),
+        username(random_u64() % 1_000_000_000),
+        None,
+        None,
+        None,
+        None,
+        0,
+        String::new(),
+        None,
+    )
+    .unwrap();
+    let to_b = || yo::SendTarget::Contact { id: b.user_id() };
+    assert!(a.send_waits(to_b()).is_none());
+    open.0.store(false, Ordering::Relaxed);
+    assert!(a.send_waits(to_b()).is_some());
+}
+
+/// A friend's key is gone and no new one comes (they blocked someone, their app is away): a Yo waits a day, then it is
+/// over and told once. The bar's line stays over a restart; "Send as Request" gets the Yo there and ends it, and so does
+/// a later Yo the hub took, never one that only waits.
+#[test]
+fn a_yo_nobody_got_is_told_and_goes_as_a_request_once_chosen() {
+    use yo::{SendTarget, YoUndelivered};
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let hub = TestHub::start();
+    let n = random_u64() % 1_000_000_000;
+    let (pa, pb, px) = (username(n), username(n + 1), username(n + 2));
+    let (ha, hb) = (Http::new(hub.url()), Http::new(hub.url()));
+    let a = shared_client(Arc::new(App(ha.clone())), &Disk::new(), &pa, Some("ALICE"));
+    let b = shared_client(Arc::new(App(hb.clone())), &Disk::new(), &pb, Some("BOB"));
+    let x = client(&hub, &px, "MALLORY", Disk::new());
+    let to_b = || SendTarget::Contact { id: b.user_id() };
+    for (other, name) in [(&a, &pb), (&x, &pb)] {
+        other.send(SendTarget::Contact { id: name.clone() }, MessageKind::Yo).unwrap();
+        drain(&b);
+        b.accept(other.user_id()).unwrap();
+        drain(other);
+        drain(&b);
+    }
+    let lost = |on: bool| {
+        hb.faults.lock().unwrap().clear();
+        if on {
+            for _ in 0..40 {
+                hb.fault(&oyip::net::api::deliver_path(&yo_tests::user_id(&a.user_id())), yo_tests::Fault::Answer(507));
+            }
+        }
+    };
+    // B's new key does not reach A.
+    lost(true);
+    b.set_blocked(x.user_id(), true).unwrap();
+    a.send(to_b(), MessageKind::Yo).unwrap();
+    a.send(to_b(), MessageKind::Yo).unwrap();
+    let paper = Paper::new();
+    let kept = YoUndelivered::new(None, a.user_id(), paper.clone(), 0);
+    let skew = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let clock = skew.clone();
+    let now = move || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        since.as_millis() as u64 + clock.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let round = |client: &Arc<YoClient>, kept: &YoUndelivered| {
+        let events = client.sync(0).unwrap();
+        let told = events.iter().filter(|e| matches!(e, YoEvent::NotSent { group: None, .. })).count();
+        kept.took(events, client.clone(), now());
+        told
+    };
+    assert_eq!(round(&a, &kept), 0);
+    assert!(a.send_waits(to_b()).is_some() && kept.users().is_empty(), "it waits for their key");
+    a.core_for_tests(|c| c.set_clock(Arc::new(now.clone())));
+    skew.store(DAY + 60_000, std::sync::atomic::Ordering::Relaxed);
+    let told: usize = (0..3).map(|_| round(&a, &kept)).sum();
+    assert_eq!(told, 2);
+    assert!(a.send_waits(to_b()).is_none());
+    assert_eq!(kept.users(), [b.user_id()]);
+    let kept = YoUndelivered::new(Some(paper.has()), a.user_id(), paper.clone(), now());
+    assert!(kept.contents(b.user_id()) == [MessageKind::Yo], "one for both, over a restart");
+    // Left behind as Yo ended in the middle of a sign-out: nothing of it for the next account, which writes over it.
+    let left = Paper::new();
+    left.0.lock().unwrap().0 = paper.has();
+    let next = YoUndelivered::new(Some(left.has()), b.user_id(), left.clone(), now());
+    assert!(next.users().is_empty() && next.contents(b.user_id()).is_empty(), "another account's");
+    assert!(next.due() && next.took(Vec::new(), b.clone(), now()) && !next.due());
+    assert!(YoUndelivered::new(Some(left.has()), a.user_id(), left, now()).users().is_empty(), "gone from the file");
+
+    // Another one that waits too ends nothing.
+    a.send(to_b(), MessageKind::Yo).unwrap();
+    kept.sent(b.user_id());
+    round(&a, &kept);
+    assert_eq!(kept.users(), [b.user_id()]);
+    // Chosen: it goes signed, B gets it and B's next Yo brings the key.
+    let before = drain(&b).len();
+    let again = kept.queue_again(b.user_id(), a.clone()).unwrap();
+    assert!(again.queued && again.error.is_none() && kept.users().is_empty(), "the outbox has it");
+    assert!(kept.queue_again(b.user_id(), a.clone()).is_none(), "a second tap sends and signs nothing");
+    a.send_as_request(b.user_id()).unwrap();
+    round(&a, &kept);
+    assert!(a.send_waits(to_b()).is_none() && kept.users().is_empty(), "the hub has it");
+    let yos = |e: &&YoEvent| matches!(e, YoEvent::Message { user, .. } if *user == a.user_id());
+    assert_eq!((before, drain(&b).iter().filter(yos).count()), (0, 2), "the later one and this, each once");
+}
+
+/// "Not Delivered" stays while its Yo could not go again or its file not be written, and is never sent twice.
+#[test]
+fn what_nobody_got_goes_again_once_or_stays() {
+    use yo::{SendTarget, YoUndelivered};
+    let hub = TestHub::start();
+    let n = random_u64() % 1_000_000_000;
+    let a = client(&hub, &username(n), "ALICE", Disk::new());
+    let b = client(&hub, &username(n + 1), "BOB", Disk::new());
+    a.send(SendTarget::Contact { id: username(n + 1) }, MessageKind::Yo).unwrap();
+    drain(&b);
+    b.accept(a.user_id()).unwrap();
+    drain(&a);
+    drain(&b);
+    let ended = |kind| YoEvent::NotSent { user: b.user_id(), group: None, sent_at_ms: 1, kind };
+    let paper = Paper::new();
+    let kept = YoUndelivered::new(None, a.user_id(), paper.clone(), 0);
+    paper.room(0);
+    assert!(!kept.took(vec![ended(MessageKind::Yo), ended(a_photo(1))], a.clone(), 1), "its event is to come again");
+    assert!(!kept.took(Vec::new(), a.clone(), 1), "not written: the next round tries again");
+    // Numbers are taken only once the file has what went before.
+    let again = kept.queue_again(b.user_id(), a.clone()).unwrap();
+    assert!(!again.queued && matches!(again.error, Some(yo::YoError::Save { .. })));
+    assert!(a.waiting() == 0 && kept.contents(b.user_id()).len() == 2);
+    paper.room(usize::MAX);
+    assert!(
+        kept.took(Vec::new(), a.clone(), 1)
+            && YoUndelivered::new(Some(paper.has()), a.user_id(), paper.clone(), 1).due()
+    );
+
+    a.set_blocked(b.user_id(), true).unwrap();
+    let again = kept.queue_again(b.user_id(), a.clone()).unwrap();
+    assert!(!again.queued && matches!(again.error, Some(yo::YoError::Blocked)));
+    assert_eq!(kept.contents(b.user_id()).len(), 2, "it did not go: still there");
+    a.set_blocked(b.user_id(), false).unwrap();
+    b.send(SendTarget::Contact { id: a.user_id() }, MessageKind::Yo).unwrap();
+    drain(&a);
+
+    let taps: Vec<_> = std::thread::scope(|s| {
+        let tap = || kept.queue_again(b.user_id(), a.clone());
+        let both = [s.spawn(tap), s.spawn(tap)];
+        both.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(taps.iter().any(Option::is_some) && kept.users().is_empty());
+    assert!(kept.queue_again(b.user_id(), a.clone()).is_none());
+    a.deliver().unwrap();
+    let got = drain(&b).into_iter().filter(|e| matches!(e, YoEvent::Message { .. })).count();
+    assert_eq!(got, 2, "the photo and the Yo, once each");
+}
+
+/// The app's file of what nobody got, with room for so many writes.
+struct Paper(Mutex<(Vec<u8>, usize)>);
+
+impl Paper {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new((Vec::new(), usize::MAX))))
+    }
+    fn has(&self) -> Vec<u8> {
+        self.0.lock().unwrap().0.clone()
+    }
+    fn room(&self, writes: usize) {
+        self.0.lock().unwrap().1 = writes;
+    }
+}
+
+impl yo::UndeliveredFile for Paper {
+    fn write(&self, kept: Vec<u8>) -> bool {
+        let mut paper = self.0.lock().unwrap();
+        if paper.1 == 0 {
+            return false;
+        }
+        *paper = (kept, paper.1 - 1);
+        true
+    }
+}
+
+/// A and B, friends; A's clock goes ahead by the last.
+fn friends(hub: &TestHub) -> (Arc<YoClient>, Arc<YoClient>, Arc<std::sync::atomic::AtomicU64>) {
+    let (a, b, skew, _) = befriended(hub);
+    (a, b, skew)
+}
+
+/// And nothing A sends reaches B, whose new key is lost on the way.
+fn apart(hub: &TestHub) -> (Arc<YoClient>, Arc<YoClient>, Arc<std::sync::atomic::AtomicU64>) {
+    let (a, b, skew, hb) = befriended(hub);
+    let x = client(hub, &username(random_u64() % 1_000_000_000), "MALLORY", Disk::new());
+    x.send(yo::SendTarget::Contact { id: b.username().unwrap() }, MessageKind::Yo).unwrap();
+    drain(&b);
+    b.accept(x.user_id()).unwrap();
+    for _ in 0..40 {
+        hb.fault(&oyip::net::api::deliver_path(&yo_tests::user_id(&a.user_id())), yo_tests::Fault::Answer(507));
+    }
+    b.set_blocked(x.user_id(), true).unwrap();
+    (a, b, skew)
+}
+
+#[allow(clippy::type_complexity)]
+fn befriended(hub: &TestHub) -> (Arc<YoClient>, Arc<YoClient>, Arc<std::sync::atomic::AtomicU64>, Arc<Http>) {
+    let n = random_u64() % 1_000_000_000;
+    let (pa, pb) = (username(n), username(n + 1));
+    let hb = Http::new(hub.url());
+    let a = shared_client(Arc::new(App(Http::new(hub.url()))), &Disk::new(), &pa, Some("ALICE"));
+    let b = shared_client(Arc::new(App(hb.clone())), &Disk::new(), &pb, Some("BOB"));
+    a.send(yo::SendTarget::Contact { id: pb }, MessageKind::Yo).unwrap();
+    drain(&b);
+    b.accept(a.user_id()).unwrap();
+    drain(&a);
+    drain(&b);
+    let skew = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let clock = skew.clone();
+    a.core_for_tests(|c| {
+        c.set_clock(Arc::new(move || {
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            since.as_millis() as u64 + clock.load(std::sync::atomic::Ordering::Relaxed)
+        }))
+    });
+    (a, b, skew, hb)
+}
+
+fn a_photo(n: u8) -> MessageKind {
+    let (id, key, sha256) = (vec![n; 16], vec![n; 32], vec![n; 32]);
+    MessageKind::Photo { media: yo::YoMedia { id, key, sha256, size: 9, width: 1, height: 1 } }
+}
+
+/// A later Yo that ended too, its event not with the app yet, ends nothing: the photo before it stays.
+#[test]
+fn a_later_yo_that_ended_unheard_keeps_the_photo() {
+    use yo::{SendTarget, YoUndelivered};
+    let hub = TestHub::start();
+    let (a, b, skew) = apart(&hub);
+    let to_b = || SendTarget::Contact { id: b.user_id() };
+    let kept = YoUndelivered::new(None, a.user_id(), Paper::new(), 0);
+    let ended = YoEvent::NotSent { user: b.user_id(), group: None, sent_at_ms: 1, kind: a_photo(1) };
+    kept.took(vec![ended], a.clone(), 1);
+    a.send(to_b(), MessageKind::Yo).unwrap();
+    kept.sent(b.user_id());
+    a.sync(0).unwrap(); // it waits for their key from here on
+    kept.took(Vec::new(), a.clone(), 1);
+    assert_eq!(kept.users(), [b.user_id()], "it waits");
+    skew.store(24 * 60 * 60 * 1000 + 60_000, std::sync::atomic::Ordering::Relaxed);
+    let told: Vec<_> =
+        (0..3).flat_map(|_| a.sync(0).unwrap()).filter(|e| matches!(e, YoEvent::NotSent { .. })).collect();
+    assert!(told.len() == 1 && a.send_waits(to_b()).is_none());
+    // Handed out, on its way to the bars; a round of another thread comes first.
+    kept.took(Vec::new(), a.clone(), 1);
+    assert!(kept.contents(b.user_id()) == [a_photo(1)], "handed out, not taken yet");
+    // Or kept for the app by another process.
+    a.core_for_tests(|c| {
+        let mut handed = Vec::new();
+        c.acknowledge_only(|e| {
+            handed.push(e.clone());
+            false
+        });
+        c.hand_back(&handed);
+    });
+    kept.took(Vec::new(), a.clone(), 1);
+    assert!(kept.contents(b.user_id()) == [a_photo(1)], "not handed out yet");
+    kept.took(a.saved_events().unwrap(), a.clone(), 1);
+    assert!(kept.contents(b.user_id()) == [a_photo(1), MessageKind::Yo]);
+}
+
+/// Another device's Yo of before what nobody got, heard of after it, is no later one.
+#[test]
+fn an_older_yo_heard_of_late_ends_nothing() {
+    use yo::YoUndelivered;
+    let hub = TestHub::start();
+    let (a, b, _) = apart(&hub);
+    let kept = YoUndelivered::new(None, a.user_id(), Paper::new(), 0);
+    kept.took(
+        vec![YoEvent::NotSent { user: b.user_id(), group: None, sent_at_ms: 20, kind: a_photo(1) }],
+        a.clone(),
+        20,
+    );
+    let sent = |sent_at_ms| vec![YoEvent::Sent { user: b.user_id(), sent_at_ms, kind: MessageKind::Yo }];
+    kept.took(sent(10), a.clone(), 20);
+    assert_eq!(kept.users(), [b.user_id()], "sent before it");
+    kept.took(sent(30), a.clone(), 30);
+    assert!(kept.users().is_empty(), "sent after it");
+}
+
+/// Yo ends as a photo goes again, its file as it was before (not written, or no more time): what is there by its number is
+/// not sent or asked about again, also once the hub has it and whatever else waits. What never got there stays.
+#[test]
+fn cut_off_on_its_way_again_it_goes_once_or_stays() {
+    use yo::{SendTarget, YoUndelivered};
+    let hub = TestHub::start();
+    let (a, b, _) = friends(&hub);
+    let to_b = || SendTarget::Contact { id: b.user_id() };
+    let paper = Paper::new();
+    let kept = YoUndelivered::new(None, a.user_id(), paper.clone(), 0);
+    kept.took(vec![YoEvent::NotSent { user: b.user_id(), group: None, sent_at_ms: 1, kind: a_photo(1) }], a.clone(), 1);
+    let after = || YoUndelivered::new(Some(paper.has()), a.user_id(), Paper::new(), 1);
+    // It never got there, though an extension sent something else to them since.
+    a.send(to_b(), MessageKind::Yo).unwrap();
+    let again = after();
+    again.took(Vec::new(), a.clone(), 1);
+    assert!(again.contents(b.user_id()) == [a_photo(1)], "kept");
+
+    paper.room(0);
+    assert!(kept.queue_again(b.user_id(), a.clone()).unwrap().queued && a.waiting() == 1);
+    for delivered in [false, true] {
+        if delivered {
+            a.deliver().unwrap();
+            assert_eq!(a.waiting(), 0);
+        }
+        assert!(after().queue_again(b.user_id(), a.clone()).is_none(), "no second photo");
+        let again = after();
+        assert!(again.took(Vec::new(), a.clone(), 1) && again.users().is_empty(), "nor asked about");
+    }
+    let photos = |e: &YoEvent| matches!(e, YoEvent::Message { kind: MessageKind::Photo { .. }, .. });
+    assert_eq!(drain(&b).iter().filter(|e| photos(e)).count(), 1);
+}
+
+/// The core's own bound for its numbers is an hour, a line stays 28 days: it forgets one only as it takes the next, which
+/// is `queue_again`, after it took what is there off the file.
+#[test]
+fn the_core_keeps_a_number_until_the_next() {
+    let hub = TestHub::start();
+    let (a, b, skew) = friends(&hub);
+    let user = b.user_id();
+    a.core_for_tests(|c| {
+        c.for_command(Some("one"), |c| c.send(&user, yo_core::Content::Yo)).unwrap();
+        skew.store(29 * 24 * 60 * 60 * 1000, std::sync::atomic::Ordering::Relaxed);
+        c.send(&user, yo_core::Content::Yo).unwrap();
+        assert!(c.command("one").is_some());
+        c.for_command(Some("two"), |c| c.send(&user, yo_core::Content::Yo)).unwrap();
+        assert!(c.command("one").is_none() && c.command("two").is_some());
+    });
+}
+
+/// A widget's Yo has a number too, and taking one makes the core forget those over an hour old: not while the file still
+/// has what went under one, or that would go a second time. The widget's waits: without its number it could go twice.
+#[test]
+fn a_widgets_number_makes_none_forgotten_that_the_file_still_has() {
+    use yo::{SendTarget, YoUndelivered};
+    let hub = TestHub::start();
+    let (a, b, skew) = friends(&hub);
+    let to_b = || SendTarget::Contact { id: b.user_id() };
+    let paper = Paper::new();
+    let kept = YoUndelivered::new(None, a.user_id(), paper.clone(), 0);
+    kept.took(
+        vec![YoEvent::NotSent { user: b.user_id(), group: None, sent_at_ms: 1, kind: MessageKind::Yo }],
+        a.clone(),
+        1,
+    );
+    let before = paper.has();
+    paper.room(0);
+    assert!(kept.queue_again(b.user_id(), a.clone()).unwrap().queued);
+    a.deliver().unwrap();
+    assert!(paper.has() == before, "gone, and the file does not know");
+    skew.store(2 * 60 * 60 * 1000, std::sync::atomic::Ordering::Relaxed);
+    let refused = kept.send_numbered(to_b(), MessageKind::Yo, "1".into(), a.clone());
+    assert!(matches!(refused, Err(yo::YoError::Save { .. })) && !kept.has_tap("1".into(), a.clone()));
+    // Yo starts anew with the file as it is.
+    paper.room(usize::MAX);
+    let kept = YoUndelivered::new(Some(before), a.user_id(), paper.clone(), 2);
+    kept.took(Vec::new(), a.clone(), 2);
+    assert!(kept.users().is_empty() && kept.queue_again(b.user_id(), a.clone()).is_none());
+    // With the file up to date it has its number: the same tap again sends nothing.
+    assert!(kept.send_numbered(to_b(), MessageKind::Yo, "2".into(), a.clone()).unwrap().is_some());
+    assert!(kept.send_numbered(to_b(), MessageKind::Yo, "2".into(), a.clone()).unwrap().is_none());
+    let got = drain(&b).into_iter().filter(|e| matches!(e, YoEvent::Message { kind: MessageKind::Yo, .. })).count();
+    assert_eq!(got, 2, "the one again, and a Yo for the tap with a number");
+}
+
+/// A widget's work run anew long after its tap asks whether the Yo went, instead of asking the person: the core knows it
+/// over its hour, until it takes the next number. Asking sends nothing.
+#[test]
+fn a_widgets_tap_is_known_until_the_core_forgets_it() {
+    use yo::{SendTarget, YoUndelivered};
+    let hub = TestHub::start();
+    let (a, b, skew) = friends(&hub);
+    let to_b = || SendTarget::Contact { id: b.user_id() };
+    let kept = YoUndelivered::new(None, a.user_id(), Paper::new(), 0);
+    let has = |tap: &str| kept.has_tap(tap.into(), a.clone());
+    assert!(!has("1"), "never sent");
+    assert!(kept.send_numbered(to_b(), MessageKind::Yo, "1".into(), a.clone()).unwrap().is_some());
+    assert!(has("1") && !has("2"));
+    skew.store(2 * 60 * 60 * 1000, std::sync::atomic::Ordering::Relaxed);
+    assert!(has("1"), "after the hour");
+    assert!(kept.send_numbered(to_b(), MessageKind::Yo, "2".into(), a.clone()).unwrap().is_some());
+    assert!(!has("1") && has("2"), "forgotten with the next");
+    let got = drain(&b).into_iter().filter(|e| matches!(e, YoEvent::Message { kind: MessageKind::Yo, .. })).count();
+    assert_eq!(got, 2);
+}
+
+/// A photo whose wait ended goes again: it is not taken for one that arrived. Sealed or as a request, once.
+#[test]
+fn a_photo_nobody_got_arrives_once_sent_again() {
+    use yo::{SendTarget, YoUndelivered};
+    let hub = TestHub::start();
+    let (a, b, skew) = apart(&hub);
+    a.send(SendTarget::Contact { id: b.user_id() }, a_photo(1)).unwrap();
+    a.sync(0).unwrap(); // it waits for their key from here on
+    skew.store(24 * 60 * 60 * 1000 + 60_000, std::sync::atomic::Ordering::Relaxed);
+    let kept = YoUndelivered::new(None, a.user_id(), Paper::new(), 0);
+    for _ in 0..3 {
+        kept.took(a.sync(0).unwrap(), a.clone(), 1);
+    }
+    assert!(kept.contents(b.user_id()) == [a_photo(1)] && a.waiting() == 0);
+    let again = kept.queue_again(b.user_id(), a.clone()).unwrap();
+    assert!(again.queued && again.error.is_none() && a.waiting() > 0 && kept.users().is_empty());
+    a.send_as_request(b.user_id()).unwrap();
+    assert!(kept.queue_again(b.user_id(), a.clone()).is_none());
+    // Its event was never acknowledged. Over an hour later something of another one goes, and the core forgets the number.
+    let other = client(&hub, &username(random_u64() % 1_000_000_000), "CAROL", Disk::new());
+    a.send(SendTarget::Contact { id: other.username().unwrap() }, MessageKind::Yo).unwrap();
+    let other = other.user_id();
+    kept.took(
+        vec![YoEvent::NotSent { user: other.clone(), group: None, sent_at_ms: 1, kind: a_photo(2) }],
+        a.clone(),
+        1,
+    );
+    skew.fetch_add(2 * 60 * 60 * 1000, std::sync::atomic::Ordering::Relaxed);
+    assert!(kept.queue_again(other, a.clone()).unwrap().queued);
+    a.core_for_tests(|c| {
+        let mut handed = Vec::new();
+        c.acknowledge_only(|e| {
+            handed.push(e.clone());
+            false
+        });
+        c.hand_back(&handed);
+    });
+    kept.took(a.saved_events().unwrap(), a.clone(), 1);
+    assert!(!kept.users().contains(&b.user_id()), "asked about again though it went");
+    let photos = |e: &YoEvent| matches!(e, YoEvent::Message { kind: MessageKind::Photo { .. }, .. });
+    assert_eq!(drain(&b).iter().filter(|e| photos(e)).count(), 1);
+}
+
+/// Two plain Yos nobody got go again as one: neither's event, not acknowledged, brings the line back.
+#[test]
+fn two_yos_nobody_got_are_settled_by_the_one_sent_again() {
+    settled_by_the_one_sent_again(false, false);
+}
+
+/// The same with the newer one's acknowledged, the older one's not (its batch could not be written).
+#[test]
+fn an_older_yo_is_settled_by_the_one_sent_again_for_a_newer() {
+    settled_by_the_one_sent_again(true, false);
+}
+
+/// And with Yo ending as the one was in the outbox, before the older one's event was acknowledged for it.
+#[test]
+fn an_older_yo_is_settled_by_the_one_sent_again_though_yo_ended_in_it() {
+    settled_by_the_one_sent_again(true, true);
+}
+
+fn settled_by_the_one_sent_again(newer_acknowledged: bool, ends: bool) {
+    use yo::{SendTarget, YoUndelivered};
+    let hub = TestHub::start();
+    let (a, b, skew) = apart(&hub);
+    let (user, paper) = (b.user_id(), Paper::new());
+    for _ in 0..2 {
+        a.send(SendTarget::Contact { id: user.clone() }, MessageKind::Yo).unwrap();
+        a.sync(0).unwrap();
+        skew.fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
+    }
+    skew.fetch_add(24 * 60 * 60 * 1000 + 60_000, std::sync::atomic::Ordering::Relaxed);
+    let kept = YoUndelivered::new(None, a.user_id(), paper.clone(), 0);
+    let told: Vec<_> =
+        (0..3).flat_map(|_| a.sync(0).unwrap()).filter(|e| matches!(e, YoEvent::NotSent { .. })).collect();
+    assert_eq!(told.len(), 2, "both ended");
+    let sent_at = |e: &yo_core::Event| match e {
+        yo_core::Event::NotSent { sent_at_ms, .. } => *sent_at_ms,
+        _ => 0,
+    };
+    kept.took(told, a.clone(), 1);
+    if newer_acknowledged {
+        a.core_for_tests(|c| {
+            let mut newest = 0;
+            c.acknowledge_only(|e| {
+                newest = newest.max(sent_at(e));
+                false
+            });
+            c.acknowledge_only(|e| sent_at(e) == newest);
+        });
+    }
+    assert!(kept.contents(user.clone()) == [MessageKind::Yo], "one for both");
+    // Yo ends before it acknowledged them; the one goes again, then something else is looked at.
+    let kept = match ends {
+        false => {
+            assert!(kept.queue_again(user.clone(), a.clone()).unwrap().queued && kept.users().is_empty());
+            kept
+        }
+        // All that is there of it is the number in the outbox (`YoUndelivered::queue`), and the file as it was.
+        true => {
+            let id = yo_core::undelivered::Undelivered::read(&paper.has(), &a.user_id()).ids().remove(0);
+            a.core_for_tests(|c| c.for_command(Some(&id), |c| c.send(&user, yo_core::Content::Yo)).map(drop)).unwrap();
+            let kept = YoUndelivered::new(Some(paper.has()), a.user_id(), paper.clone(), 1);
+            kept.took(Vec::new(), a.clone(), 1);
+            assert!(kept.users().is_empty(), "the outbox has it");
+            kept
+        }
+    };
+    assert!(kept.queue_again(user.clone(), a.clone()).is_none());
+    a.core_for_tests(|c| {
+        let mut handed = Vec::new();
+        c.acknowledge_only(|e| {
+            handed.push(e.clone());
+            false
+        });
+        c.hand_back(&handed);
+    });
+    let again = YoUndelivered::new(Some(paper.has()), a.user_id(), paper, 1);
+    again.took(a.saved_events().unwrap(), a.clone(), 1);
+    assert!(again.users().is_empty(), "asked about again though it went");
+}
+
+/// A Yo from a widget that ended before the app heard of the widget's note: the time from before it was sent ends neither
+/// it nor what is older only because of it. A later one does.
+#[test]
+fn its_own_note_heard_of_late_ends_no_yo() {
+    use yo::{SendTarget, YoUndelivered};
+    let hub = TestHub::start();
+    let (a, b, skew) = apart(&hub);
+    let user = b.user_id();
+    let kept = YoUndelivered::new(None, a.user_id(), Paper::new(), 0);
+    kept.took(
+        vec![YoEvent::NotSent { user: user.clone(), group: None, sent_at_ms: 1, kind: a_photo(1) }],
+        a.clone(),
+        1,
+    );
+    let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    a.send(SendTarget::Contact { id: user.clone() }, MessageKind::Yo).unwrap();
+    a.sync(0).unwrap();
+    skew.store(24 * 60 * 60 * 1000 + 60_000, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..3 {
+        kept.took(a.sync(0).unwrap(), a.clone(), 1);
+        a.core_for_tests(|c| c.acknowledge_only(|_| true));
+    }
+    let note = |sent_at_ms| vec![YoEvent::Sent { user: user.clone(), sent_at_ms, kind: MessageKind::Yo }];
+    kept.took(note(began), a.clone(), 1);
+    assert!(kept.contents(user.clone()) == [a_photo(1), MessageKind::Yo], "its own");
+    kept.took(note(began + 60_000), a.clone(), 1);
+    assert!(kept.users().is_empty(), "a later one");
+}
+
+/// Older than the hub's file while Yo runs: gone here too, from the file as well.
+#[test]
+fn too_old_it_goes_without_another_one() {
+    use yo::YoUndelivered;
+    let hub = TestHub::start();
+    let n = random_u64() % 1_000_000_000;
+    let a = client(&hub, &username(n), "ALICE", Disk::new());
+    let paper = Paper::new();
+    let kept = YoUndelivered::new(None, a.user_id(), paper.clone(), 0);
+    let user = "ab".repeat(16);
+    let ended = YoEvent::NotSent { user: user.clone(), group: None, sent_at_ms: 1, kind: a_photo(1) };
+    kept.took(vec![ended], a.clone(), 1);
+    let late = 29 * 24 * 60 * 60 * 1000;
+    let read = YoUndelivered::new(Some(paper.has()), a.user_id(), paper.clone(), late);
+    assert!(read.users().is_empty() && read.due(), "the file still has it");
+    assert!(kept.took(Vec::new(), a, late) && kept.users().is_empty() && !kept.due());
+    assert!(!String::from_utf8(paper.has()).unwrap().contains(&user));
+}
+
+/// Holds one request once armed, until let go.
+struct Gated(App, Mutex<Option<std::sync::mpsc::Receiver<()>>>, Mutex<std::sync::mpsc::Sender<()>>);
+impl HttpTransport for Gated {
+    fn opened(&self, _: String, _: String, _: u16) {}
+
+    fn request(&self, method: String, path: String, headers: Vec<yo::Header>, body: Vec<u8>) -> HttpResult {
+        let armed = self.1.lock().unwrap().take();
+        if let Some(go) = armed {
+            self.2.lock().unwrap().send(()).unwrap();
+            go.recv().unwrap();
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
+/// A turn that is always had, writing down what its steps are at.
+struct Told(Mutex<Vec<String>>, Mutex<std::sync::mpsc::Sender<()>>);
+impl yo::StateLock for Told {
+    fn lock(&self) -> Result<(), yo::YoError> {
+        Ok(())
+    }
+    fn held(&self) -> bool {
+        true
+    }
+    fn unlock(&self, _: bool) {}
+    fn doing(&self, step: String) {
+        let waits = step.contains(" waits for ");
+        self.0.lock().unwrap().push(step);
+        if waits {
+            self.1.lock().unwrap().send(()).unwrap();
+        }
+    }
+}
+
+/// A turn held long names its step, and the one it waits for: places in the code, nothing else.
+#[test]
+fn a_turn_says_which_step_it_is_at() {
+    use std::sync::mpsc::channel;
+    let hub = TestHub::start();
+    let disk = Disk::new();
+    drop(client(&hub, &username(random_u64() % 1_000_000_000), "A", disk.clone()));
+    let ((asks, asked), (go, gone), (waits, waited)) = (channel(), channel(), channel());
+    let slow = Arc::new(Gated(App(Http::new(hub.url())), Mutex::new(None), Mutex::new(asks)));
+    let told = Arc::new(Told(Mutex::default(), Mutex::new(waits)));
+    disk.thaw();
+    let c = YoClient::open_db(slow.clone(), disk.db(), vec![7; 32], false, Some(told.clone())).unwrap();
+    told.0.lock().unwrap().clear();
+    *slow.1.lock().unwrap() = Some(gone);
+    std::thread::scope(|s| {
+        s.spawn(|| c.own_devices().unwrap());
+        asked.recv().unwrap();
+        s.spawn(|| c.own_devices().unwrap());
+        waited.recv_timeout(std::time::Duration::from_secs(20)).expect("the step says it waits");
+        go.send(()).unwrap();
+    });
+    let told = told.0.lock().unwrap();
+    let at = &told[1];
+    let line = at.strip_prefix("lib.rs:").expect("the file alone, no path");
+    assert!(line.parse::<u32>().is_ok(), "{at}");
+    let reads = format!("{at} reads the state");
+    assert_eq!(*told, [reads.clone(), at.clone(), format!("{at} waits for {at}"), reads, at.clone()]);
 }

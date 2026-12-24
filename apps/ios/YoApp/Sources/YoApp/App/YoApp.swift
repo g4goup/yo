@@ -15,8 +15,6 @@ import os
   /// One Yo to a bar from outside the list (a group just made), as the list sends it (`FriendList.yoNow`).
   var yo: ((Friend) -> Void)?
   var banner: String?
-  var deletion: ListDeletion?
-  var undo: (() -> Void)?
 }
 
 /// The app's objects (made once, in `YoApp.init`), for the content of sheets: each sheet gets them once more
@@ -29,50 +27,37 @@ import os
   static var outbox: MediaOutbox?
 }
 
-/// "Offline", a problem (tap: again) or a deletion's undo, in a glass capsule floating over the content at the bottom
-/// edge: no room of its own, so no bar moves as it comes and goes.
+/// "Offline" or a problem (tap: again), in a glass capsule floating over the content at the bottom edge: no room of its
+/// own, so no bar moves as it comes and goes.
 struct NoticeBar: View {
   private var notice: DeleteNotice { .shared }
   private func retry() {
-    if notice.deletion == nil && !Availability.shared.offline { Problems.shared.retry?() }
+    if !Availability.shared.offline { Problems.shared.retry?() }
     // "Offline" tapped: fresh connections and the inbox asked at once.
-    else if notice.deletion == nil { Reconnect.now() }
+    else { Reconnect.now() }
   }
 
   var body: some View {
     ZStack {
-      if notice.deletion != nil || notice.banner != nil {
+      if let banner = notice.banner {
         HStack(spacing: 8) {
-          if let deletion = notice.deletion {
-            TimelineView(.animation) { _ in
-              Circle().trim(from: 0, to: max(0, min(1, (Double(deletion.deadline) - Double(DeleteNotice.now)) / 3000)))
-                .stroke(.white, lineWidth: 2).rotationEffect(.degrees(-90))
-                .frame(width: 14, height: 14)
+          Circle().fill(.red).frame(width: 7, height: 7)
+          Text(banner).font(.custom("Montserrat-Bold", size: 16))
+            .lineLimit(1).minimumScaleFactor(0.5)
+          if banner == "Offline" {
+            TimelineView(.periodic(from: .now, by: 0.45)) { context in
+              let n = Int(context.date.timeIntervalSinceReferenceDate / 0.45) % 4
+              Text(String(repeating: ".", count: n) + String(repeating: " ", count: 3 - n))
+                .font(.custom("Montserrat-Bold", size: 16)).monospaced()
             }
-            Text("\(deletion.name) deleted").font(.custom("Montserrat-Bold", size: 16))
-              .lineLimit(1).minimumScaleFactor(0.5)
-            Button("Undo") { notice.undo?() }.font(.system(size: 16, weight: .bold))
-          } else {
-            HStack(spacing: 8) {
-              Circle().fill(.red).frame(width: 7, height: 7)
-              Text(notice.banner ?? "").font(.custom("Montserrat-Bold", size: 16))
-                .lineLimit(1).minimumScaleFactor(0.5)
-              if notice.banner == "Offline" {
-                TimelineView(.periodic(from: .now, by: 0.45)) { context in
-                  let n = Int(context.date.timeIntervalSinceReferenceDate / 0.45) % 4
-                  Text(String(repeating: ".", count: n) + String(repeating: " ", count: 3 - n))
-                    .font(.custom("Montserrat-Bold", size: 16)).monospaced()
-                }
-                .padding(.leading, -6)
-              }
-            }
-            // One element, the words alone: VoiceOver read the moving dots as an element of their own.
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(notice.banner ?? "")
-            .accessibilityAddTraits(Problems.shared.retry == nil ? [] : [.isButton])
-            .accessibilityAction { retry() }
+            .padding(.leading, -6)
           }
         }
+        // One element, the words alone: VoiceOver read the moving dots as an element of their own.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(banner)
+        .accessibilityAddTraits(Problems.shared.retry == nil ? [] : [.isButton])
+        .accessibilityAction { retry() }
         .foregroundStyle(.white)
         .padding(.horizontal, 18).frame(minHeight: 44)
         .contentShape(.capsule)
@@ -83,7 +68,6 @@ struct NoticeBar: View {
       }
     }
     .animation(.easeInOut(duration: 0.2), value: notice.banner)
-    .animation(.easeInOut(duration: 0.2), value: notice.deletion?.id)
   }
 }
 
@@ -151,13 +135,33 @@ struct YoApp: App {
       Self.forget(friends, inbox, outbox)
       friends.add("YoGPT")
     }
-    accounts.wiping = { outbox.clear(wiping: true) }
+    // Also signed out in the background, before there is a window.
+    accounts.wiping = {
+      Self.forget(friends, inbox, outbox)
+      outbox.clear(wiping: true)  // last: its files go only after this
+    }
+    inbox.undelivered.signedIn = { [weak accounts] in accounts?.client }
     notifications = NotificationDelegate(inbox: inbox, friends: friends, accounts: accounts)
-    friends.stored = { [weak accounts] changed, removed in accounts?.store(changed, removed: removed) }
-    AppDelegate.silentSync = { await inbox.syncOnce(accounts: accounts, friends: friends) }
+    friends.stored = { [weak accounts] in accounts?.store($0, removed: $1, arrived: $2) }
+    AppDelegate.silentSync = {
+      let result = await inbox.syncOnce(accounts: accounts, friends: friends)
+      var settled = false
+      if let client = accounts.client { settled = (try? await Hub.run { client.waiting() == 0 }) ?? false }
+      await YoSend.sendLate(settled: settled, gone: settled)
+      return result
+    }
+    // Yos from outside the app that iOS cut off (LateYo): now, or told. For as long as the app runs.
+    _ = NotificationCenter.default.addObserver(
+      forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil
+    ) { [weak accounts] _ in
+      Task.detached { await YoSend.sendLate(settled: true) }
+      Task { await accounts?.saveSyncedAgain() }
+    }
     Reconnect.inbox = { inbox.reconnect() }
     Reconnect.accounts = { accounts.openNow(wake: true) }
+    Reconnect.outbox = { outbox.connected() }
     HubTransport.answered = { Problems.hubAnswered() }
+    HubTransport.renewed = { Task { @MainActor in Reconnect.inbox?() } }
     Reconnect.watchPath()
     Reconnect.watchScenes()
     UNUserNotificationCenter.current().delegate = notifications
@@ -173,6 +177,7 @@ struct YoApp: App {
     inbox.forgetMedia()
     outbox.clear()
     ShareInbox.clear()
+    LateYo.forgetAll()
   }
 
   private func updateBanner() {
@@ -213,6 +218,7 @@ struct YoApp: App {
       .onChange(of: Problems.shared.text) { _, _ in updateBanner() }
       .task(id: phase) {
         guard phase == .active else { return }
+        HubTransport.front.store(true, ordering: .relaxed)
         // Every 20 s; every 3 s while a request failed ("Offline" shows or is about to): it goes as soon as the hub
         // answers, also while the inbox's own request still waits.
         var last = ContinuousClock.now - .seconds(20)
@@ -238,7 +244,10 @@ struct YoApp: App {
           Self.forget(friends, inbox, outbox)
         } else {
           // A new or re-signed-in account with nobody on the list gets YoGPT, who always answers.
-          if friends.all.isEmpty { friends.add("YoGPT") }
+          if friends.all.isEmpty {
+            friends.add("YoGPT")
+            Task { await inbox.identify(["YoGPT"], accounts: accounts, friends: friends) }
+          }
           // An invite link opened on the way in comes next (FriendList), unless it is one's own name.
           if let me = accounts.account?.username { Invite.shared.signedIn(as: me) }
         }
@@ -264,6 +273,12 @@ struct YoApp: App {
         Perf.timed("app.shareList") { ShareInbox.publish(list) }
       }
       .task { Launch.later { ShareInbox.publish(accounts.shareList(friends)) } }
+      // The hub answers again though no other network came: what waited for it goes.
+      .onChange(of: Availability.shared.offline) { _, offline in
+        guard !offline else { return }
+        outbox.connected(sure: false)
+        inbox.wake()
+      }
       .onChange(of: accounts.client == nil, initial: true) { _, none in
         guard !none, let client = accounts.client else { return }
         Perf.mark("app.client")
@@ -272,6 +287,7 @@ struct YoApp: App {
         }
         outbox.flush(accounts: accounts)
         ShareInbox.take(outbox: outbox, accounts: accounts)
+        inbox.resendKept(from: true, accounts: accounts, friends: friends)
         inbox.fetchMedia(client: client)
         // A list with friends shows its saved copy and takes the storage later; one without takes it at once, and the
         // add row waits for it (`AccountStore.storageRead`).
@@ -302,6 +318,7 @@ struct YoApp: App {
           // First, so what goes out on the return goes on fresh connections.
           Reconnect.phase(active: phase == .active, background: phase == .background)
           guard phase == .active else { return }
+          accounts.client?.hurry()
           WatchLink.shared.refresh()
           Perf.mark("app.active")
           accounts.openNow(wake: true)  // also resumes an unfinished old-install update
@@ -436,8 +453,17 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, Se
     withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void
   ) {
     let info = notification.request.content.userInfo
+    // A Yo that did not go: said also while Yo is in front.
+    if LateYo.isNotice(notification.request.identifier) {
+      return DispatchQueue.main.async { completionHandler([.banner, .list, .sound]) }
+    }
     // A push that names nobody: the app's own wait at the hub brings the Yo.
-    guard let sender = info["from"] as? String else { return DispatchQueue.main.async { completionHandler([]) } }
+    guard let sender = info["from"] as? String else {
+      return DispatchQueue.main.async { [accounts] in
+        accounts.client?.hurry()
+        completionHandler([])
+      }
+    }
     let senderName = info["sender"] as? String
     let id = info["id"] as? String ?? notification.request.identifier
     Task { @MainActor [inbox] in
@@ -485,7 +511,10 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, Se
       do {
         try await YoSend.send(to: target, owner: owner)
         WidgetSent.note(to: target, back: true)
-      } catch {}
+      } catch {
+        let bar = ShareBridge.readList()?.friends.first { $0.to == target }
+        await LateYo.tell(error, name: bar?.title ?? sender ?? last?.name ?? target, back: true)
+      }
       return
     }
     guard let sender else { return }
@@ -662,6 +691,8 @@ enum Reconnect {
   static var inbox: (() -> Void)?
   /// The account's state opened again at once if a try to open it waits for its next round (`AccountStore.openNow`).
   static var accounts: (() -> Void)?
+  /// Photos and videos that met no connection go (`MediaOutbox.connected`).
+  static var outbox: (() -> Void)?
   /// Out of front (or not in front yet: a launch in the background for a push or a widget): the first time in front
   /// reconnects.
   private static var away = true
@@ -673,6 +704,23 @@ enum Reconnect {
   /// notification opens Yo (inactive until then, which may take a while behind Face ID): one made then went on the
   /// connections from before the suspension.
   static var inFront: Bool { !away }
+
+  /// `inFront`, asked before a wait for it: with a window active before either scene phase said so (or another one gone
+  /// to the background), the return's reconnect now, never a wait for good.
+  static func isInFront() -> Bool {
+    if away, UIApplication.shared.connectedScenes.contains(where: {
+      $0 is UIWindowScene && $0.activationState == .foregroundActive
+    }) {
+      phase(active: true, background: false)
+    }
+    return inFront
+  }
+
+  /// Once in front. False: cancelled before it.
+  static func untilInFront() async -> Bool {
+    while !isInFront() { guard (try? await Task.sleep(for: .milliseconds(20))) != nil else { return false } }
+    return !Task.isCancelled
+  }
 
   /// The list's window scene leaving and coming back, as UIKit tells it, beside SwiftUI's scene phase (the app's, over
   /// all its scenes): a return it does not report as one still reconnects. Either comes first; the other then changes
@@ -698,9 +746,12 @@ enum Reconnect {
       lastPhase = name
       StuckOffline.trail.note("phase \(name)" + (active && away ? " (back in front)" : ""))
     }
+    // Here too, not only with SwiftUI's phase: a return UIKit alone tells left it off (`HubTransport.nodes`).
+    if active, !background { HubTransport.front.store(true, ordering: .relaxed) }
     if background {
       away = true
       Availability.shared.background()
+      HubTransport.front.store(false, ordering: .relaxed)
       HubTransport.dropPolls()
     } else if active, away {  // not after Control Center or a notification pulled over Yo: the wait goes on
       away = false
@@ -723,6 +774,7 @@ enum Reconnect {
     HubTransport.reconnect()
     inbox?()
     accounts?()
+    outbox?()
     // A sign-out the hub did not confirm: asked again now, in front or on a network (`PushOff`).
     if PushOff.pending { Task.detached(priority: .utility) { PushOff.retry() } }
   }

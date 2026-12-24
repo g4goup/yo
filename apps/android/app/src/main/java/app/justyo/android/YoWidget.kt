@@ -36,7 +36,6 @@ import androidx.glance.action.actionParametersOf
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetManager
-import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.ActionCallback
 import androidx.glance.appwidget.action.actionRunCallback
@@ -54,7 +53,12 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import uniffi.yo.ProductText
 import uniffi.yo.productWidgetEligible
@@ -85,6 +89,14 @@ private fun Context.widgetPicks(id: Int, account: String?): List<String> {
     val keys = JSONArray(preferences.getString("friends:$id", "[]"))
     return List(keys.length()) { keys.getString(it) }
 }
+
+/** Counts up as a widget's friends are chosen: one being drawn reads them anew. */
+private val widgetChosen = kotlinx.coroutines.flow.MutableStateFlow(0)
+
+/** Whether a tap on [key] still means it: a widget with chosen friends ([picks]) sends to none but them, whatever the
+ *  launcher still shows. Without a choice among the [friends] it shows them all. */
+internal suspend fun widgetTapCounts(key: String, picks: List<String>, friends: suspend () -> List<String>): Boolean =
+    key in picks || picks.isEmpty() || friends().none { it in picks }
 
 /** Text as a bitmap in Montserrat Bold: RemoteViews cannot use the app's font. Scaled down to fit, never cut. */
 internal fun Context.wordsBitmap(text: String, size: Float, width: Float, height: Float): Bitmap {
@@ -127,10 +139,12 @@ class YoWidget : GlanceAppWidget() {
             val friends by remember { repo.state.map { it.friends to it.username }.distinctUntilChanged().map { (all, _) -> all.filter(::eligible) } }
                 .collectAsState(shownAtStart)
             val account = repo.widgetAccount()
+            val chosen by widgetChosen.collectAsState()
+            val picks = remember(chosen, account) { context.widgetPicks(widgetId, account) }
             val sent by WidgetSent.bars.collectAsState()
             val size = LocalSize.current
             val slots = (size.height / 44.dp).toInt().coerceIn(1, WidgetSlots)
-            val selected = productWidgetIdSelection(friends.map { it.key }, context.widgetPicks(widgetId, account),
+            val selected = productWidgetIdSelection(friends.map { it.key }, picks,
                 account != null, slots.toUInt(), slots.toUInt()).map { friends[it.toInt()] }
             WidgetColumn(widgetBackground()) {
                 if (selected.isEmpty()) {
@@ -153,7 +167,7 @@ class YoWidget : GlanceAppWidget() {
                                 .clickable(actionRunCallback<WidgetSend>(actionParametersOf(
                                     WidgetSend.friend to friend.key, WidgetSend.account to account.orEmpty()))),
                                 contentAlignment = WidgetAlignment.Center) {
-                                WidgetWords(context, if (friend.key in sent) copy(ProductText.SENT_YO) else friend.widgetName(),
+                                WidgetWords(context, sent[friend.key]?.words ?: friend.widgetName(),
                                     if (single) 28f else font, size.width, rowHeight)
                             }
                         }
@@ -194,24 +208,70 @@ internal fun WidgetWords(context: Context, text: String, size: Float, width: Dp,
         GlanceModifier.widgetFillMaxWidth().widgetHeight(height))
 }
 
-class YoWidgetReceiver : GlanceAppWidgetReceiver() {
+class YoWidgetReceiver : YoGlanceReceiver() {
     override val glanceAppWidget = YoWidget()
 }
 
-/** Bars a widget tap just sent a Yo to: they say "Sent Yo!" for the core's moment, as iOS's widget. */
+/** What a widget says of a tap. */
+internal class WidgetSaid(val tap: Any, val words: String)
+
+/** What [run] says of one tap stands on [bar] until the tap is over. A later tap has the bar from its first word on: an
+ *  earlier one, still under way, neither writes over it nor takes it away. [redraw] gets the time it has. In all less than
+ *  8 s: Android gives the tap's broadcast 10. */
+internal suspend fun <K> kotlinx.coroutines.flow.MutableStateFlow<Map<K, WidgetSaid>>.tap(
+    bar: K, redraw: suspend (ms: Long) -> Unit, run: suspend (say: suspend (String) -> Unit) -> Unit) {
+    val tap = Any()
+    var first = true
+    try {
+        kotlinx.coroutines.withTimeoutOrNull(SAID_MS) {
+            run { words ->
+                update { if (first || it[bar]?.tap === tap) it + (bar to WidgetSaid(tap, words)) else it }
+                first = false
+                redraw(DRAW_MS)
+            }
+        }
+    } finally {
+        update { if (it[bar]?.tap === tap) it - bar else it }
+        // Also where its time ran out: else the words would stay there.
+        withContext(NonCancellable) { redraw(LAST_MS) }
+    }
+}
+
+/** Longest wait before a tap for what Yo knows, longest its words stand, and longest the drawing after them, before it is
+ *  left to [WidgetDraw]. */
+internal const val KNOWN_MS = 1_000L
+private const val SAID_MS = 5_000L
+private const val LAST_MS = 1_500L
+
+/** Bars a widget tap sent a Yo to: "Sending", then how it ended ("Sent Yo", "Waiting to Send"), as the app's bar. */
 internal object WidgetSent {
-    val bars = kotlinx.coroutines.flow.MutableStateFlow(emptySet<String>())
+    val bars = kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String, WidgetSaid>())
+
+    /** Sends with [send], which gives this tap's own id, and tells [say] what to show: "Sending" until that Yo ended,
+     *  then its end's words for the core's moment. Never "Sent" before the hub has it, nor for another tap's Yo. */
+    suspend fun follow(ends: kotlinx.coroutines.flow.Flow<Pair<java.util.UUID, String?>>, send: () -> java.util.UUID,
+                       say: suspend (String) -> Unit) = kotlinx.coroutines.coroutineScope {
+        val tap = send()
+        val end = async { ends.first { it.first == tap }.second }
+        say(copy(ProductText.SENDING))
+        end.await()?.let { say(it); kotlinx.coroutines.delay(uniffi.yo.productDisplayTiming().widgetSentSecs.toLong() * 1000) }
+    }
 }
 
 class WidgetSend : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val key = parameters[friend] ?: return
-        YoWork.enqueue(context, "send", key, parameters[account])
-        WidgetSent.bars.value += key
-        YoWidget().update(context, glanceId)
-        kotlinx.coroutines.delay(uniffi.yo.productDisplayTiming().widgetSentSecs.toLong() * 1000)
-        WidgetSent.bars.value -= key
-        YoWidget().update(context, glanceId)
+        val picks = context.widgetPicks(GlanceAppWidgetManager(context).getAppWidgetId(glanceId), parameters[account])
+        // Not known in time: it does not count, never a Yo to the wrong one.
+        val counts = kotlinx.coroutines.withTimeoutOrNull(KNOWN_MS) {
+            widgetTapCounts(key, picks) { context.repository.state.first { !it.loading }.widgetFriends().map { it.key } }
+        }
+        if (counts != true) return YoWidget().draw(context, glanceId)
+        // The friend's bar on every list widget says it, so each is drawn.
+        WidgetSent.bars.tap(key, tappedFirst({ YoWidget().draw(context, glanceId, it) },
+            { YoWidget().drawAll(context, YoWidgetReceiver::class.java, but = glanceId) })) { say ->
+            WidgetSent.follow(context.repository.widgetEnds, { YoWork.enqueue(context, "send", key, parameters[account]) }, say)
+        }
     }
 
     companion object {
@@ -245,9 +305,16 @@ class YoWidgetConfiguration : ComponentActivity() {
                         actions = {
                             TextButton(enabled = account != null && !saving, onClick = {
                                 saving = true
-                                widgetPreferences().edit { putString("friends:$id", JSONArray(selected).toString()); putString("account:$id", account) }
+                                val picks = JSONArray(selected).toString()
                                 lifecycleScope.launch {
-                                    YoWidget().update(this@YoWidgetConfiguration, glanceId)
+                                    // Kept and drawn also where the screen is left at once.
+                                    withContext(NonCancellable) {
+                                        withContext(Dispatchers.IO) {
+                                            widgetPreferences().edit(commit = true) { putString("friends:$id", picks); putString("account:$id", account) }
+                                        }
+                                        widgetChosen.update { it + 1 }
+                                        YoWidget().draw(this@YoWidgetConfiguration, glanceId)
+                                    }
                                     setResult(Activity.RESULT_OK, result)
                                     finish()
                                 }

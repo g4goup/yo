@@ -7,10 +7,29 @@ import YoCore
 extension FriendList {
   func reacting(_ content: some View) -> some View {
     changes(content)
+      // A video shared to a friend, too long, the share sheet closed before its part was chosen: the trimmer here, once
+      // nothing else is on screen. It outlives this task, which ends as soon as the trimmer is up.
+      .task(id: scenePhase == .active ? ShareInbox.trims.next?.share.id : nil) {
+        guard scenePhase == .active, ShareInbox.trims.next != nil else { return }
+        while !freeForTrimmer {
+          do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+        }
+        await ShareInbox.choose(outbox: outbox, accounts: accounts) { videoTrim = $0 }
+      }
       .onChange(of: cheers) { Haptic.arrival() }
       .sensoryFeedback(.start, trigger: recordingFor) { (_: Friend?, new: Friend?) in new != nil }
       .sensoryFeedback(.selection, trigger: viewing) { (old: [Arrival]?, new: [Arrival]?) in old == nil && new != nil }
       .preferredColorScheme(.dark)  // white status bar and bar items on purple
+  }
+
+  /// No sheet, alert, picker, camera hold or viewer, and no banner of what did not go still to be read. The alerts have
+  /// no state in common, so UIKit is asked too.
+  var freeForTrimmer: Bool {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+      .filter { $0.activationState == .foregroundActive }
+    return listVisible && cameraEdgeEnabled && !edgeActive && !cameraCovered && Problems.shared.shown != .failed
+      && !scenes.isEmpty
+      && scenes.flatMap(\.windows).allSatisfy { $0.rootViewController?.presentedViewController == nil }
   }
 
   func changes(_ content: some View) -> some View {
@@ -47,6 +66,13 @@ extension FriendList {
       .onChange(of: inbox.mediaChanges) { syncListMedia() }
       .onChange(of: outbox.unsentTo, initial: true) { syncUnsent() }
       .onChange(of: inbox.unsentBars) { syncUnsent() }
+      .onChange(of: inbox.undelivered.users, initial: true) { syncUndelivered() }
+      .onChange(of: Set(friends.all.filter { !$0.blocked }.compactMap(\.user))) { before, now in
+        // Removed or blocked, here or on another device: nothing of theirs is kept.
+        for user in before.subtracting(now) { inbox.undelivered.forget(user) }
+        syncUndelivered()
+      }
+      .task { await inbox.undelivered.load() }
       .onChange(of: inbox.sentElsewhere) {
         // Sent from another device of this account: the bar shows it as a Yo sent here.
         for user in inbox.takeSentElsewhere() {
@@ -58,7 +84,31 @@ extension FriendList {
         outbox.wentLater = { to, kind in
           guard let friend = friends.all.first(where: { $0.target == to }) else { return }
           Stats.sent(to: friend.name, at: .now)  // its time; counts stay as they were
-          showSent(to: friend, kind == .video ? BarSendText.sentVideo : BarSendText.sentPhoto, thenOnTop: true)
+          Task { await showGone(to: friend, kind == .video ? BarSendText.sentVideo : BarSendText.sentPhoto) }
+        }
+        outbox.passedOn = { to in inbox.sentElsewhere(to: to, accounts: accounts) }
+        outbox.waits = { to, words in
+          guard let friend = friends.all.first(where: { $0.target == to }) else { return }
+          showSent(to: friend, words)
+        }
+        // A Yo kept without a network and gone, or refused, now: its bar tells it, as after a tap.
+        inbox.keptEnded = { friend, words in
+          if words == Inbox.groupEmpty { emptyGroup.found(friend) }
+          showSent(to: friend, words ?? BarSendText.sentYo, thenOnTop: words == nil)
+        }
+        // A photo for a group nobody else is in did not go and never will: the list asks to delete the group, as after
+        // a Yo.
+        outbox.groupEmpty = { to in
+          guard let friend = friends.all.first(where: { $0.target == to }) else { return }
+          emptyGroup.found(friend)
+          showSent(to: friend, Inbox.groupEmpty)
+        }
+        let (queue, inbox, bars) = (outbox, inbox, bars)
+        friends.leftGroups = { left, gone in
+          emptyGroup.left(left)
+          for bar in gone { bars.leave(bar) }
+          inbox.dropUnsent(to: left)
+          queue.drop(to: left)
         }
       }
       .onChange(of: scenePhase, initial: true) { publish(listModel.foreground(now: listNow, active: scenePhase == .active)) }
@@ -148,58 +198,69 @@ extension FriendList {
       guard !batch.isEmpty else { return }
       syncListFriends()
       cheers += 1
-      withAnimation(inbox.busy ? nil : .snappy(duration: 0.2)) {
-        for arrival in batch {
-          guard let friend = friends.shownBar(for: arrival) else { continue }
-          publish(listModel.received(now: listNow, id: friend.key.uuidString,
-            kind: arrival.video != nil ? .video : (arrival.photo != nil ? .photo : .yo), token: arrival.id,
-            sender: groupSender(arrival, friend: friend)))
-        }
+      var changes: [ListChange] = []
+      for arrival in batch {
+        guard let friend = friends.shownBar(for: arrival) else { continue }
+        let sender = groupSender(arrival, friend: friend)
+        if let sender, let name = sender.name { changes.append(.senderNamed(user: sender.user, name: name)) }
+        changes.append(.received(id: friend.key.uuidString,
+          kind: arrival.video != nil ? .video : (arrival.photo != nil ? .photo : .yo), token: arrival.id,
+          sender: sender?.user))
       }
+      withAnimation(inbox.busy ? nil : .snappy(duration: 0.2)) { publish(changes) }
       syncListMedia()
     }
   }
 
-  func groupSender(_ arrival: Arrival, friend: Friend) -> String? {
+  func groupSender(_ arrival: Arrival, friend: Friend) -> (user: String, name: String?)? {
     guard friend.group != nil else { return nil }
     // Plain group Yo ids are group/user/time; media ids start with group+user.
-    let user = Inbox.sender(of: arrival) ?? arrival.id.split(separator: "/").dropFirst().first.map(String.init)
-    if let user, let name = inbox.memberNames[user] ?? friends.all.first(where: { $0.user == user })?.name {
-      publish(listModel.senderNamed(now: listNow, user: user, name: name))
-    }
-    return user
+    guard let user = Inbox.sender(of: arrival) ?? arrival.id.split(separator: "/").dropFirst().first.map(String.init)
+    else { return nil }
+    return (user, inbox.memberNames[user] ?? friends.all.first(where: { $0.user == user })?.name)
   }
 
-  func syncSenderNames() {
+  /// Many changes at once: each snapshot is the whole list and `publish` goes through all of it, so one per contact or
+  /// Yo held the screen for seconds with thousands of them (#54).
+  func publish(_ changes: [ListChange]) {
+    if !changes.isEmpty { publish(listModel.all(now: listNow, changes: changes)) }
+  }
+
+  func syncSenderNames() { publish(senderNames()) }
+
+  func senderNames() -> [ListChange] {
     var names = Dictionary(friends.all.compactMap { friend in friend.user.map { ($0, friend.name) } },
       uniquingKeysWith: { first, _ in first })
     names.merge(inbox.memberNames) { _, known in known }
-    for (user, name) in names where name != "?" {
-      publish(listModel.senderNamed(now: listNow, user: user, name: name))
-    }
+    return names.compactMap { user, name in name == "?" ? nil : .senderNamed(user: user, name: name) }
   }
 
   func syncListFriends() {
     Perf.timed("list.syncFriends") {
-      syncSenderNames()
-      publish(listModel.friends(now: listNow, rows: listFriends))
-      syncListMedia()
+      // The names and media come with the rows: published once, below.
+      let rows = listModel.friends(now: listNow, rows: listFriends)
+      let changes = senderNames() + listMediaChanges()
+      if changes.isEmpty { publish(rows) } else { publish(changes) }
     }
   }
 
-  func syncListMedia() {
+  func syncListMedia() { publish(listMediaChanges()) }
+
+  func listMediaChanges() -> [ListChange] {
+    var changes: [ListChange] = []
     for friend in friends.shown {
       let id = friend.key.uuidString
       let waiting = inbox.media(for: friend) ?? []
       let videos = waiting.map(\.isVideo)
       guard (listMedia.each[id] ?? []) != videos else { continue }
       listMedia.each[id] = videos
-      publish(listModel.mediaChanged(now: listNow, id: id, kinds: videos.map { $0 ? .video : .photo }))
+      changes.append(.mediaChanged(id: id, kinds: videos.map { $0 ? .video : .photo }))
       // Kept from before a restart, no Yo told the model who sent it: the newest one's sender, from its id.
       if friend.group != nil, let user = waiting.last.flatMap(Inbox.sender(of:)) {
-        publish(listModel.mediaSender(now: listNow, id: id, user: user))
+        changes.append(.mediaSender(id: id, user: user))
       }
     }
+    return changes
   }
 
   /// Projects core state into per-row observable render slots; gestures and artwork stay here.
@@ -207,25 +268,17 @@ extension FriendList {
     DeleteNotice.shared.receive = { publish($0) }
     DeleteNotice.shared.yo = { bar in Task { await yoNow(bar) } }
     DeleteNotice.shared.banner = snapshot.banner
-    DeleteNotice.shared.deletion = snapshot.deletion
-    DeleteNotice.shared.undo = snapshot.deletion == nil ? nil : {
-      withAnimation(.snappy) { publish(listModel.undoDelete(now: listNow)) }
-    }
-    for id in snapshot.committedDeletes {
-      if let friend = friends.all.first(where: { $0.key.uuidString == id }) { friends.remove(friend) }
-    }
     let now = Date.now
     let order = snapshot.rows.map(\.id)
     let anchor = snapshot.lockedRow ?? lockedRow
     if order != listOrder {
       // Only a reshuffle of the same bars waits for the taps to end; a bar added or gone goes at once.
-      let deleting = snapshot.deletion != nil || !snapshot.committedDeletes.isEmpty
-      if !listOrder.isEmpty && !deleting && Set(order) == Set(listOrder) && orderHeld(now) {
+      if !listOrder.isEmpty && Set(order) == Set(listOrder) && orderHeld(now) {
         heldOrder = order
         if heldSince == nil { heldSince = now }
         scheduleHeldFlush()
       } else {
-        applyOrder(order, anchor: anchor, promote: !listOrder.isEmpty && !deleting)
+        applyOrder(order, anchor: anchor, promote: !listOrder.isEmpty)
       }
     } else {
       heldOrder = nil
@@ -254,6 +307,7 @@ extension FriendList {
       let pauseChanged = bar.modelPaused != paused
       if pauseChanged { bar.modelPaused = paused }
       if bar.modelUnsent != row.unsent { bar.modelUnsent = row.unsent }
+      if bar.modelUndelivered != row.undelivered { bar.modelUndelivered = row.undelivered }
       if bar.modelLine != row.line { bar.modelLine = row.line }
       let previous = landings[friend.name]
       if row.yoCount > 0 {

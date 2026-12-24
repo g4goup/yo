@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use yo_core::statedb::{DbStore, StateDb};
 use yo_core::SendYo;
 use yo_core::{Client, Content, Event, Push, Response, Transport};
-use yo_tests::{affinity, hub_key, random_u64, set_affinity, username, Http, TestHub};
+use yo_tests::{affinity, random_u64, set_affinity, username, Http, TestHub};
 
 /// The state files' key: a measurement's own, thrown away with them.
 const STATE_KEY: [u8; 32] = [7; 32];
@@ -223,7 +223,6 @@ fn main() {
                             Arc::new(LoadHttp { http: Http::unrecorded(url.clone()), errors: errors.clone() });
                         let user = username(base + i as u64);
                         let mut client = Client::register_username(transport, &user, None, None, Push::none()).unwrap();
-                        client.set_hub_keys(vec![hub_key()]);
                         if let Some(states) = &states {
                             let path = states.join(format!("{i}.sqlite"));
                             let db = Arc::new(StateDb::open_fresh(path, STATE_KEY, Arc::new(|_| {})).unwrap());
@@ -396,29 +395,29 @@ fn main() {
         })
         .collect();
     let envelope = yo_tests::junk(0x5A);
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let raw = runtime.block_on(async {
-        let client = reqwest::Client::builder().pool_max_idle_per_host(args.connections).build().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(raw_seconds);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(raw_seconds);
+    let (mut latencies, mut errors) = (Latency::new(), 0u64);
+    std::thread::scope(|scope| {
         let tasks: Vec<_> = (0..args.connections)
             .map(|c| {
-                let (client, url, envelope, targets) = (client.clone(), url.clone(), envelope.clone(), targets.clone());
-                tokio::spawn(async move {
-                    let mut latencies = Latency::new();
-                    let mut errors = 0u64;
+                let (url, envelope, targets) = (&url, &envelope, &targets);
+                scope.spawn(move || {
+                    let http = Http::unrecorded(url.clone());
+                    let body = yo_tests::copies(&[1], envelope);
+                    let (mut latencies, mut errors) = (Latency::new(), 0u64);
                     let mut k = c;
                     while Instant::now() < deadline {
                         let (path, hash, access) = &targets[k % targets.len()];
                         k += 1;
+                        let mut headers = vec![
+                            (oyip::net::api::HEADER_COPIES.to_owned(), "1".to_owned()),
+                            (oyip::net::api::HEADER_DEVICES.to_owned(), hash.clone()),
+                        ];
+                        headers.extend(access.iter().map(|a| (oyip::net::api::HEADER_ACCESS.to_owned(), a.clone())));
                         let t = Instant::now();
-                        let mut request =
-                            client.post(format!("{url}{path}")).header(oyip::net::api::HEADER_DEVICES, hash.as_str());
-                        if let Some(access) = access {
-                            request = request.header(oyip::net::api::HEADER_ACCESS, access.as_str());
-                        }
-                        let request = request.body(envelope.clone());
-                        match request.send().await {
-                            Ok(r) if r.status().as_u16() == 202 => latencies.record(t.elapsed()),
+                        match http.request("POST", path, &headers, &body) {
+                            Ok(r) if r.status == 202 => latencies.record(t.elapsed()),
                             _ => errors += 1,
                         }
                     }
@@ -426,17 +425,13 @@ fn main() {
                 })
             })
             .collect();
-        let started = Instant::now();
-        let mut all = Latency::new();
-        let mut errors = 0;
         for task in tasks {
-            let (latencies, e) = task.await.unwrap();
-            all.merge(latencies);
+            let (l, e) = task.join().unwrap();
+            latencies.merge(l);
             errors += e;
         }
-        (all, errors, started.elapsed().as_secs_f64())
     });
-    let (latencies, errors, raw_s) = raw;
+    let raw_s = started.elapsed().as_secs_f64();
     let delivered = latencies.count;
     let raw = serde_json::json!({
         "connections": args.connections,

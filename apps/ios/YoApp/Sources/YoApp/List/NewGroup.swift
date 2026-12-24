@@ -1,4 +1,5 @@
-// Add Group (spec 3.4): a name and up to 19 friends known by user id (a name the hub never confirmed can't join yet).
+// Add Group (spec 3.4): a name and friends, as many as the hub's groups take, known by user id (a name the hub never
+// confirmed can't join yet).
 import SwiftUI
 import YoCore
 
@@ -15,16 +16,21 @@ struct NewGroupSheet: View {
   @State private var members: Set<String> = []
   @State private var creating = false
   @State private var failed = false
-
-  /// The most others in a group: 20 with this account.
-  private static let most = 19
+  /// The most members, this account among them.
+  @State private var size = GroupSize.usual
+  /// Some of those chosen get the group only later (`groupWaits`).
+  @State private var waits = false
+  /// The most others.
+  private var most: Int { size - 1 }
+  /// Chosen past the limit the hub named meanwhile.
+  private var over: Int { GroupSize.over(chosen: members.count, size: size) }
 
   private var choices: [Friend] {
     friends.all.filter { $0.user != nil && $0.group == nil && !$0.blocked && !$0.gone }
   }
 
   private var canCreate: Bool {
-    !creating && !members.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    !creating && !members.isEmpty && over == 0 && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   private var filteredChoices: [Friend] {
@@ -34,7 +40,11 @@ struct NewGroupSheet: View {
   var body: some View {
     NavigationStack {
       form
-      .task { ownName = accounts.account?.username ?? "You" }
+      .task {
+        ownName = accounts.account?.username ?? "You"
+        size = await GroupSize.known(accounts.client)
+        size = await GroupSize.load(accounts.client)
+      }
       .searchable(text: $search, prompt: "Find Friends")
       .navigationTitle("New Group")
       .navigationBarTitleDisplayMode(.inline)
@@ -67,10 +77,10 @@ struct NewGroupSheet: View {
         ForEach(filteredChoices) { friend in
           let user = friend.user ?? ""
           let chosen = members.contains(user)
-          let unavailable = !chosen && members.count >= Self.most
+          let unavailable = !chosen && members.count >= most
           Button {
             naming = false
-            if chosen { members.remove(user) } else if members.count < Self.most { members.insert(user) }
+            if chosen { members.remove(user) } else if members.count < most { members.insert(user) }
           } label: {
             GroupMemberRow(name: friend.name, selected: chosen)
           }
@@ -80,9 +90,12 @@ struct NewGroupSheet: View {
           .opacity(unavailable ? 0.4 : 1)
         }
       } header: {
-        Text("Members · \(members.count + 1) of 20")
+        Text("Members · \(members.count + 1) of \(size)")
       } footer: {
-        Text("You can add up to \(Self.most) friends, plus yourself.")
+        VStack(alignment: .leading, spacing: 8) {
+          Text(GroupSize.line(size: size, over: over))
+          if waits { Text("More than 20 of them haven’t answered you yet. 20 get the group now, the others about one an hour.") }
+        }
       }
       if failed {
         Section {
@@ -93,6 +106,14 @@ struct NewGroupSheet: View {
     }
     .formStyle(.grouped)
     .disabled(creating)
+    .task(id: members) {
+      let client = accounts.client
+      let answer = await GroupSize.waits(Array(members)) { chosen in
+        guard let client else { return false }
+        return try await Hub.run { try client.groupWaits(members: chosen) }
+      }
+      if let answer { waits = answer }
+    }
   }
 
   private func create() {
@@ -105,14 +126,14 @@ struct NewGroupSheet: View {
     Task {
       do {
         let made = try await Hub.run { try client.createGroup(name: FriendList.groupName(name), members: members) }
-        await inbox.absorb(made.events, client: client, friends: friends)
-        if let groups = try? await Hub.run({ try client.groups() }) { friends.takeGroups(groups) }
+        await inbox.absorb(made.events, client: client, accounts: accounts, friends: friends)
+        await inbox.readGroups(client: client, accounts: accounts, friends: friends)
         let bar = friends.all.first(where: { $0.group == made.id })
         if let bar {
           let names = members.compactMap { id in friends.all.first { $0.user == id }?.name }.sorted()
           await GroupNotice.send(
             [.user(GroupNotice.me(accounts)), " made ", .group(bar.name)] + GroupNotice.with(names), to: bar,
-            accounts: accounts, outbox: outbox)
+            from: client, accounts: accounts, outbox: outbox)
         }
         dismiss()
         // Its first Yo goes to the members once the list shows again, so "Sent Yo" is seen there (none in it: no Yo,
@@ -124,6 +145,37 @@ struct NewGroupSheet: View {
       }
       creating = false
     }
+  }
+}
+
+/// The hub's answer, had already, for the core to read.
+private final class Answered: HttpTransport {
+  private let answer: HttpResult
+  init(answer: HttpResult) { self.answer = answer }
+  func request(method: String, path: String, headers: [Header], body: Data) -> HttpResult { answer }
+  func opened(method: String, path: String, status: UInt16) {}
+}
+
+/// The hub's limit (GroupSize), asked as a sheet that adds some opens.
+extension GroupSize {
+  /// The one the client has, from the hub's last answer: what a sheet begins with.
+  static func known(_ client: YoClient?) async -> Int {
+    guard let client else { return usual }
+    return (try? await Hub.run { Int(try client.groupSize()) }) ?? usual
+  }
+
+  /// The hub's, given to the client too, by the core as on Android (a hub that names none: 20); not answered: the one
+  /// the client has.
+  static func load(_ client: YoClient?) async -> Int {
+    guard let client else { return usual }
+    // Asked beside the account's requests, as `Devices.check`: no answer is no "Offline", nor a report.
+    let request = URLRequest(url: Hub.url.appending(path: ".well-known/yo-hub"), timeoutInterval: 8)
+    guard let (data, response) = try? await HubTransport.publicData(for: request) else { return await known(client) }
+    let status = UInt16((response as? HTTPURLResponse)?.statusCode ?? 0)
+    let answer = Answered(answer: HttpResult(status: status, body: data, error: nil, headers: []))
+    let asked = try? await Hub.run(reportErrors: false) { try hubGroupSize(transport: answer) }
+    if let asked { try? await Hub.run { try client.setGroupSize(size: asked) } }
+    return await known(client)
   }
 }
 

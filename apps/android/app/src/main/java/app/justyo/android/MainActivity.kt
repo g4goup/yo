@@ -129,8 +129,8 @@ class YoViewModel(application: Application) : AndroidViewModel(application) {
                         val isVideo = staged?.video ?: (context.contentResolver.getType(uri)?.startsWith("video/") == true ||
                             uri.path?.endsWith(".mp4") == true)
                         val prepared = staged ?: if (isVideo) MediaFiles.video(context, uri, fromCamera = fromCamera) else MediaFiles.photo(context, uri)
-                        if (sessionId != session) continue
-                        queued += media.stage(friend.target, prepared.bytes, prepared.width, prepared.height, prepared.video,
+                        val c = clientOf(session) ?: continue
+                        queued += media.stage(c, friend.target, prepared.bytes, prepared.width, prepared.height, prepared.video,
                             prepared.duration, held = !shared)
                         if (shared) {
                             sharedVideo = isVideo
@@ -143,8 +143,12 @@ class YoViewModel(application: Application) : AndroidViewModel(application) {
                 if (shared) {
                     shares.value = pendingShares.items()
                     val sent = kotlinx.coroutines.withTimeoutOrNull(30_000) {
-                        for (id in queued) while (sessionId == session && media.isWaiting(id)) kotlinx.coroutines.delay(200)
-                        sessionId == session
+                        // One that waits (their new key, their update) did not go: its bar says for what.
+                        queued.all { id ->
+                            var went = media.went(id)
+                            while (sessionId == session && went == null) { kotlinx.coroutines.delay(200); went = media.went(id) }
+                            went == true
+                        } && sessionId == session
                     } == true
                     if (sent && queued.isNotEmpty()) {
                         reportShortcutUsed(context, friend)

@@ -134,22 +134,42 @@ struct Onboarding: View {
     .padding(.bottom, 16)
     .disabled(busy || pending)
     .task {
-      guard nameField == nil else { return }
+      // A new field each time the welcome comes (back from Link Device over it, too): what still runs for the one
+      // before reaches only that.
       let field = YoNameField(transport: Hub.transport)
       nameField = field
+      if !name.isEmpty {
+        sequence = field.typed(text: name, ownKey: NewAccountKey.has(name))
+        nameState = field.state()
+      }
       await Attestation.forSignUp(field)
+      // While a check runs, it looks itself once its answer is shown.
+      if !Task.isCancelled, nameState?.phase == .tooShort { checkAgain() }
     }
-    .task(id: sequence) {
+    .task(id: NameCheck(field: nameField.map(ObjectIdentifier.init), sequence: sequence)) {
       guard let seq = sequence, let field = nameField else { return }
       let checked = name
       guard (try? await Task.sleep(for: .milliseconds(300))) != nil, sequence == seq, name == checked else { return }
       let result = await Task.detached { field.check(seq: seq) }.value
-      guard !Task.isCancelled, sequence == seq, name == checked else { return }
+      guard !Task.isCancelled, nameField === field, sequence == seq, name == checked else { return }
       nameState = result
       if let decision = result.decided { finish(decision) }
+      checkAgain()
     }
     .task {
       guard !looked else { return }
+      // A cold start signs in from the iCloud Keychain silently (also a fresh install after a Sign Out on the old one);
+      // right after a Sign Out in this run the card comes instead.
+      let fresh = !Self.signedOutThisRun
+      if fresh {
+        busy = true
+        // Not before Yo is in front, where every connection is dropped first (`Reconnect.phase`): a sign-in begun before
+        // broke off as that happened, and the person had to sign in by hand. Gone before that: the next one looks.
+        guard await Reconnect.untilInFront() else {
+          busy = false
+          return
+        }
+      }
       looked = true
       // Another phone took the account, or this device was removed as unused: said on the welcome and Sign In card.
       let moved = accounts.replacedHere
@@ -158,11 +178,7 @@ struct Onboarding: View {
       accounts.replacedHere = false
       accounts.removedInactiveHere = false
       problem = moved
-      // A cold start signs in from the iCloud Keychain silently (also a fresh install after a Sign Out on the old one);
-      // right after a Sign Out in this run the card comes instead.
-      let fresh = !Self.signedOutThisRun
       if fresh {
-        busy = true
         let back = await accounts.restoreFromKeychain(fresh: true)
         busy = false
         if back { return }
@@ -208,6 +224,12 @@ struct Onboarding: View {
     }
   }
 
+  /// A name check to run: a new field counts from the start again.
+  private struct NameCheck: Equatable {
+    let field: ObjectIdentifier?
+    let sequence: UInt64?
+  }
+
   private func typed(_ text: String) {
     let value = String(Username.latin(text).precomposedStringWithCanonicalMapping.prefix(16))
     guard value != name, !pending, !busy, let nameField else { return }
@@ -215,6 +237,13 @@ struct Onboarding: View {
     registrationRefusal = nil
     problem = nil
     sequence = nameField.typed(text: value, ownKey: NewAccountKey.has(value))
+    nameState = nameField.state()
+  }
+
+  /// App Attest often takes longer than the field waits: a name too short without it is checked once more with it.
+  private func checkAgain() {
+    guard let nameField, let again = nameField.checkAgain() else { return }
+    sequence = again
     nameState = nameField.state()
   }
 
@@ -826,6 +855,7 @@ private struct SignInCard: View {
         .font(.system(.title2, design: .monospaced, weight: .semibold))
         .lineLimit(1)
         .tint(.white)
+        .textContentType(.password)  // password managers fill it (#61); shown as typed, to be checked
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .keyboardType(.asciiCapable)

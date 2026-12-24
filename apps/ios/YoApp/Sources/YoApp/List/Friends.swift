@@ -22,6 +22,8 @@ struct Friend: Codable, Hashable, Identifiable {
   var request = false
   /// They declare themselves a bot (spec 2.1, the core's `ContactInfo.bot`): "/" before their name.
   var bot = false
+  /// A group with nobody else in it: it is deleted, not left.
+  var alone = false
   /// "Undo Before Sending" (Per Contact): a Yo to them waits `undoSeconds` under the undo ring, as a photo does.
   var undoFirst = false
   var undoSeconds: Double = Double(listTimings().undoMs) / 1000
@@ -41,7 +43,7 @@ struct Friend: Codable, Hashable, Identifiable {
     key == other.key && name == other.name && color == other.color
       && user == other.user && group == other.group && blocked == other.blocked
       && gone == other.gone && keyChanged == other.keyChanged && request == other.request
-      && bot == other.bot && undoFirst == other.undoFirst && undoSeconds == other.undoSeconds
+      && bot == other.bot && alone == other.alone && undoFirst == other.undoFirst && undoSeconds == other.undoSeconds
   }
 
   init(name: String, color: Int, user: String? = nil) {
@@ -61,6 +63,7 @@ struct Friend: Codable, Hashable, Identifiable {
     keyChanged = try c.decodeIfPresent(Bool.self, forKey: .keyChanged) ?? false
     request = try c.decodeIfPresent(Bool.self, forKey: .request) ?? false
     bot = try c.decodeIfPresent(Bool.self, forKey: .bot) ?? false
+    alone = try c.decodeIfPresent(Bool.self, forKey: .alone) ?? false
     undoFirst = try c.decodeIfPresent(Bool.self, forKey: .undoFirst) ?? false
     undoSeconds = try c.decodeIfPresent(Double.self, forKey: .undoSeconds) ?? Double(listTimings().undoMs) / 1000
     group = try c.decodeIfPresent(String.self, forKey: .group)
@@ -140,7 +143,14 @@ final class Friends {
   }
 
   /// The account's storage (`AccountStore.store`) for friends known by user id. Blocks go through `setBlocked`.
-  @ObservationIgnored var stored: (@MainActor (_ changed: [Friend], _ removed: [String]) -> Void)?
+  /// `arrived`: the change came with an event, not from this person.
+  @ObservationIgnored var stored: (@MainActor (_ changed: [Friend], _ removed: [String], _ arrived: Bool) -> Void)?
+  /// The list changes by what arrived (`reconcile`, `spell`, `markRequests`): written for the friends the storage has,
+  /// never adding or removing one.
+  @ObservationIgnored private var arriving = false
+  /// Who came on the list by what arrived since the start. The storage may have a friend made on another device only a
+  /// moment later: not pruned before it had them (`take`), and a Yo from someone removed there is seen here.
+  @ObservationIgnored private var arrivedUsers: Set<String> = []
   /// A change that is not this person's (signing out, the storage's list coming in): not written back.
   @ObservationIgnored private var quiet = false
 
@@ -159,6 +169,10 @@ final class Friends {
   }
 
   private static func typed(_ friend: Friend) -> Bool { friend.user == nil && friend.group == nil }
+
+  /// The groups (as targets) this account is out of, left here or on another device, or removed: nothing goes to them
+  /// any more. With the bars that went from the list just now.
+  @ObservationIgnored var leftGroups: (@MainActor (Set<String>, [Friend]) -> Void)?
 
   /// One bar per group this account is in (spec 3.4), new ones at the bottom until a Yo (the one sent as it is made)
   /// lifts them (`yo_ui::list`); a group left goes.
@@ -183,11 +197,16 @@ final class Friends {
         if let index = list.firstIndex(where: { $0.group == group.id }), list[index].request != !group.accepted {
           list[index].request = !group.accepted
         }
+        // This account is among a group's members.
+        if let index = list.firstIndex(where: { $0.group == group.id }) { list[index].alone = group.members.count <= 1 }
       }
       let known = Set(groups.filter { !$0.left }.map(\.id))
       list.removeAll { $0.group.map { !known.contains($0) } ?? false }
-      // `==` is by key alone: a new name or a request answered is a change too.
-      if list != all || zip(list, all).contains(where: { $0.name != $1.name || $0.request != $1.request }) { all = list }
+      let gone = all.filter { $0.group != nil && !list.contains($0) }
+      // `==` is by key alone: a new name, a request answered or the last other member gone is a change too.
+      if list != all || zip(list, all).contains(where: { !$0.contentMatches($1) }) { all = list }
+      let left = Set(groups.filter(\.left).map { "group:" + $0.id })
+      if !left.isEmpty || !gone.isEmpty { leftGroups?(left, gone) }
     }
   }
 
@@ -304,7 +323,12 @@ final class Friends {
         }
         result[user] = list[index]
       }
-      if changed { all = list }
+      if changed {
+        arrivedUsers.formUnion(added.compactMap(\.user))
+        arriving = true
+        defer { arriving = false }
+        all = list
+      }
       return result
     }
   }
@@ -338,16 +362,20 @@ final class Friends {
   }
 
   /// The hub's answer for a typed name (`Inbox.identify`); a friend removed meanwhile stays removed.
-  func found(_ name: String, user: String, spelled: String?) {
+  func found(_ name: String, user: String, spelled: String?, bot: Bool) {
     let skeleton = Username.skeleton(name)
     guard all.contains(where: { Self.typed($0) && Username.skeleton($0.name) == skeleton }) else { return }
     _ = friend(user: user, handles: [spelled ?? name])
+    if let index = userIndexes[user], all[index].bot != bot { all[index].bot = bot }
   }
 
   /// Friends already on the list take the core's spelling (never added here).
   func spell(_ contacts: [YoContact]) {
     Perf.timed("friends.spell") {
+      defer { arriving = false }
       for contact in contacts {
+        // One only typed so far is this person's own, kept with the user id it gets here.
+        arriving = userIndexes[contact.user] != nil
         let skeletons = Set(contact.handles.map(Username.skeleton))
         if all.contains(where: { $0.user == contact.user || (Self.typed($0) && skeletons.contains(Username.skeleton($0.name))) }) {
           _ = friend(user: contact.user, handles: contact.handles)
@@ -375,6 +403,8 @@ final class Friends {
         return friend.request != (!friend.blocked && users.contains(user))
       }
       guard changed else { return }
+      arriving = true
+      defer { arriving = false }
       all = all.map { friend in
         var friend = friend
         if friend.group == nil, let user = friend.user {
@@ -410,27 +440,38 @@ final class Friends {
         }) {
           list[index].user = friend.user
           list[index].blocked = friend.blocked
+          list[index].bot = friend.bot
           if let stored { list[index].name = stored }
           if let color = friend.color, list[index].color % Color.rows.count != Int(color) { list[index].color = Int(color) }
         } else {
           let name = stored ?? names[friend.user].flatMap(Self.storedName) ?? productText(text: .yoUser, lang: .english)
           var new = Friend(name: name, color: friend.color.map(Int.init) ?? list.count, user: friend.user)
           new.blocked = friend.blocked
+          new.bot = friend.bot
           list.append(new)
         }
       }
+      arrivedUsers.subtract(kept.map(\.user))  // there now: missing later, they were removed
       if prune && !seed {
-        let users = Set(kept.map(\.user))
+        let users = Set(kept.map(\.user)).union(arrivedUsers)
         list.removeAll { !$0.request && ($0.user.map { !users.contains($0) } ?? false) }  // requests aren't kept there
       }
       if list.map(Self.mirrored) != all.map(Self.mirrored) { quietly { all = list } }
+      // Whoever the core made a contact by itself (a service connected, a request said yes to) is kept there without a
+      // name: it gets the list's, so the account's other devices show it by name.
+      let unnamed = Set(kept.filter { $0.name == nil }.map(\.user))
+      let named = all.filter { friend in
+        guard let user = friend.user, unnamed.contains(user), !friend.request else { return false }
+        return friend.name != productText(text: .yoUser, lang: .english) && friend.name != "?" && Self.storedName(friend.name) != nil
+      }
+      if !seed, !named.isEmpty { stored?(named, [], true) }
       guard seed else { return }
       let keptUsers = Dictionary(kept.map { ($0.user, $0) }, uniquingKeysWith: { a, _ in a })
       let missing = all.filter { friend in
         guard let user = friend.user, !friend.request else { return false }
         return keptUsers[user].map { $0.name != friend.name } ?? true
       }
-      if !missing.isEmpty { stored?(missing, []) }
+      if !missing.isEmpty { stored?(missing, [], false) }
     }
   }
 
@@ -443,7 +484,7 @@ final class Friends {
   }
 
   private static func mirrored(_ friend: Friend) -> [String] {
-    [friend.key.uuidString, friend.name, "\(friend.color)", friend.user ?? "", "\(friend.blocked)"]
+    [friend.key.uuidString, friend.name, "\(friend.color)", friend.user ?? "", "\(friend.blocked)", "\(friend.bot)"]
   }
 
   func keyChangeSeen(_ friend: Friend) {
@@ -478,6 +519,7 @@ final class Friends {
   /// Signed out (the account's storage keeps them).
   func reset() {
     quietly { all = [] }
+    arrivedUsers = []
     keyAlerts = []
   }
 
@@ -510,11 +552,11 @@ final class Friends {
         let now = mirrorCandidate(user)
         if let now {
           if before == nil || before?.name != now.name || before?.color != now.color { changed.append(now) }
-        } else if before != nil { removed.append(user) }
+        } else if before != nil, !arriving { removed.append(user) }
         mirroredUsers[user] = now
       }
       dirtyUsers.removeAll(keepingCapacity: true)
-      if !changed.isEmpty || !removed.isEmpty { stored?(changed, removed) }
+      if !changed.isEmpty || !removed.isEmpty { stored?(changed, removed, arriving) }
     }
   }
 

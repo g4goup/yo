@@ -13,20 +13,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import kotlinx.coroutines.launch
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -106,10 +99,11 @@ internal class BarTapLock {
 
 /** What a tap on a bar does (the list's `tap`). A request's tap is its yes, a plain Yo, whatever media wait to go
  *  (picked, shared): they stay for the next name, as on iOS. Shared media go to nobody blocked or gone. */
-internal enum class BarTap { Nothing, Accept, StageShares, StagePicked, TakePhoto, Retry, Yo }
+internal enum class BarTap { Nothing, Accept, StageShares, StagePicked, TakePhoto, Retry, Ask, Yo }
 
 internal fun barTap(
     request: Boolean, blocked: Boolean, gone: Boolean, shares: Boolean, picked: Boolean, camera: Boolean, unsent: Boolean,
+    undelivered: Boolean,
 ): BarTap = when {
     shares && (blocked || gone) -> BarTap.Nothing
     request -> BarTap.Accept
@@ -117,6 +111,8 @@ internal fun barTap(
     picked -> BarTap.StagePicked
     camera -> BarTap.TakePhoto
     unsent -> BarTap.Retry
+    // "Not Delivered": asks, also for the second of two quick taps; nothing goes by itself.
+    undelivered -> BarTap.Ask
     else -> BarTap.Yo
 }
 
@@ -151,10 +147,6 @@ internal data class BarContent(
     val lines = if (friend.request) 2 else 1
 }
 
-/** The most a text may carry, in bytes of UTF-8 (spec 3.2, `MAX_TEXT` in the core): about 333 CJK *
- *  characters, and never more than the core takes. */
-private const val MAX_TEXT_BYTES = 1000
-
 @Composable internal fun FriendBar(
     repo: Repository, bar: BarContent, color: Color, camera: Boolean, left: Boolean,
     onPress: (Boolean) -> Unit, onTap: () -> Unit, onMenu: () -> Unit, onUndo: () -> Unit,
@@ -164,71 +156,6 @@ private const val MAX_TEXT_BYTES = 1000
     inControls: (windowY: Float) -> Boolean = { false },
 ) {
     val friend = bar.friend
-    // A long press writes a text: a tap still sends a plain Yo, and the menu stays one press away inside the dialog.
-    var textOpen by remember(friend.key) { mutableStateOf(false) }
-    // What was written stays when the dialog closes without a send and when a send fails: a retry retypes nothing.
-    var draft by remember(friend.key) { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-    val longPress: (() -> Unit)? = if (friend.request) null else ({ textOpen = true })
-    // A text a Yo brought, whole: the bar keeps its first 80 characters, this reads the rest of it.
-    val arrivalText = bar.row?.arrivalText.orEmpty()
-    var readOpen by remember(friend.key, arrivalText) { mutableStateOf(false) }
-    if (textOpen) {
-        // Bytes, not characters: the core takes 1000 of UTF-8, about 333 CJK characters (spec 3.2).
-        val typed = draft.trim().toByteArray().size
-        val tooLong = typed > MAX_TEXT_BYTES
-        AlertDialog(
-            onDismissRequest = { textOpen = false },
-            title = { Text(friend.name) },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        singleLine = false,
-                        isError = tooLong,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text("$typed/$MAX_TEXT_BYTES")
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = typed > 0 && !tooLong,
-                    onClick = {
-                        val body = draft.trim()
-                        textOpen = false
-                        scope.launch { if (repo.sendText(friend, body)) draft = "" }
-                    },
-                ) { Text(stringResource(R.string.send_yo_action)) }
-            },
-            dismissButton = {
-                Row {
-                    if (arrivalText.isNotEmpty()) {
-                        TextButton(onClick = { readOpen = true }) { Text(stringResource(R.string.ui_view_text)) }
-                    }
-                    TextButton(onClick = { textOpen = false; onMenu() }) {
-                        Text(stringResource(R.string.contact_actions))
-                    }
-                }
-            },
-        )
-    }
-    // The whole of the last text, selectable (the system's own copy) rather than cut at the bar's one line.
-    if (readOpen) {
-        AlertDialog(
-            onDismissRequest = { readOpen = false },
-            title = { Text(friend.name) },
-            text = {
-                SelectionContainer {
-                    Text(arrivalText, Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()))
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { readOpen = false }) { Text(stringResource(R.string.ui_close)) }
-            },
-        )
-    }
     val resources = LocalResources.current
     val tapLabel = stringResource(if (friend.request) R.string.accept_and_yo else R.string.send_yo_action)
     val menuLabel = stringResource(R.string.contact_actions)
@@ -270,7 +197,7 @@ private const val MAX_TEXT_BYTES = 1000
     }.semantics { onClick(label = tapLabel) { currentTap(); true } }
     else Modifier.combinedClickable(
         interactionSource = null, indication = null, role = Role.Button,
-        onClick = onTap, onClickLabel = tapLabel, onLongClick = longPress,
+        onClick = onTap, onClickLabel = tapLabel, onLongClick = onMenu.takeUnless { friend.request },
         onLongClickLabel = menuLabel,
     )
 

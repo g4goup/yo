@@ -1,11 +1,10 @@
 //! yo: a Yo account on the command line. On a terminal it speaks to a person (text, `yo tui`); piped or with
 //! `--json` every command prints one JSON value and `yo listen` one JSON line per event. Bots drive it (README.md).
 //!
-//!   yo [--profile NAME] [--state DIR] [--hub URL] [--hub-key KEY]… [--trust-root KEY]… [--zk-params PARAMS] [--ohttp-key CONFIG]…
-//!      [--direct] [--json] [--quiet] [--no-color] COMMAND …
+//!   yo [--profile NAME] [--state DIR] [--hub URL] [--trust-root KEY]… [--zk-params PARAMS] [--ohttp-key CONFIG]…
+//!      [--json] [--quiet] [--no-color] COMMAND …
 //!
-//! Every request goes wrapped (Oblivious HTTP, spec 4.1) to the hub's pinned OHTTP key; `--direct` sends them as
-//! they are.
+//! Every request goes wrapped (Oblivious HTTP, spec 4.1) to the hub's pinned OHTTP key.
 //!
 //! One process owns a state directory at a time. While `yo listen` runs, the other commands go to it over the
 //! directory's control socket and run there, on its client; otherwise they open the directory themselves.
@@ -15,6 +14,7 @@ mod commands;
 mod human;
 mod jpeg;
 mod listen;
+mod once;
 mod pins;
 mod quic;
 mod serve;
@@ -31,12 +31,15 @@ use std::time::{Duration, Instant};
 
 /// Exit codes: 0 done; 1 failed (`retryable` says whether later may work); 2 usage; 3 this device is gone for good
 /// (`410`: replaced by another, or the name released): stop; 4 nothing registered in the directory; 5 the hub did
-/// not accept this device's signature (`401`: a clock still off after a reboot, or a hub reset): try again later.
+/// not accept this device's signature (`401`: a clock still off after a reboot, or a hub reset): try again later; 6 a
+/// command that changes something gave no answer, and whether it was carried out cannot be told (`"outcome":
+/// "unknown"`): never run again by itself.
 pub const FAILED: i32 = 1;
 pub const USAGE: i32 = 2;
 pub const GONE: i32 = 3;
 pub const NOT_REGISTERED: i32 = 4;
 pub const UNAUTHORIZED: i32 = 5;
+pub const UNKNOWN: i32 = 6;
 
 /// How long a command waits for a directory another command has (a listener answers at once).
 const BUSY_WAIT: Duration = Duration::from_secs(30);
@@ -52,27 +55,27 @@ USAGE
   yo tui                  Open the app (also bare yo on a terminal)
 
 CORE COMMANDS
-  send       Send a Yo to a friend, user ID or group:ID (--photo JPEG, --media -)
+  send       Send a Yo to a friend, user ID or group:ID (--photo JPEG; --media - passes one on)
   friends    Friends and groups; friends add|remove NAME
-  groups     Groups: create NAME MEMBER…, rename, add, remove, leave, accept
-  requests   Requests from Strangers: list, accept|decline|block NAME, on|off
+  groups     Groups: create NAME MEMBER…, rename ID NAME, add|remove ID MEMBER…, leave|accept ID
+  requests   Yo requests: list, accept|decline|block NAME; on|off allows them or not
   block      Block someone; unblock NAME undoes it
   whois      Look up a name
-  listen     Receive: one JSON line per event until stopped (--manual-ack, --drain-media)
-  sync       Receive once (--wait S); inbox does the same, ack confirms
+  listen     Receive Yos until stopped, as JSON lines when piped (--manual-ack, --drain-media)
+  sync       Receive once (--wait S), also inbox; ack confirms what yo listen --manual-ack gave
 
 ACCOUNT
-  signup     New account with a NAME (as long as the hub asks); a bot unless --human
-  signin     Sign in: --recovery-key, or --link (QR code); --stateless for a bot answering many
-  signout    Sign out: deletes this device's account files (--yes)
-  link       Link a new device to this account (asks first)
+  signup     New account: signup NAME, a bot unless --human (the hub says how short a name may be)
+  signin     Sign in: --recovery-key, or --link (QR code); --stateless for a bot answering many people
+  signout    Sign out: removes this device and deletes its account files (--yes: without asking)
+  link       Add a device to this account: paste the link it shows (asks first)
   status     Account, device, hub and listener (also whoami)
   profiles   Accounts kept as profiles (--profile NAME)
   devices    Devices; devices remove N
-  recovery   Recovery Key: show, rotate
-  vault      The account's vault (when the hub keeps one): vault, vault migrate, vault sync
-  safety     Safety number with NAME
-  bot        bot on: mark the account as a bot, for good
+  recovery   Recovery Key: show, or rotate for a new one (the old one stops working)
+  vault      The account's encrypted vault, if the hub keeps one: vault, vault migrate, vault sync
+  safety     Safety number with NAME, to compare with theirs
+  bot        bot on: mark this account as a bot, for good
   stateless  stateless on: keep no friend list (a bot answering many people), for good
 
 BOTS
@@ -103,8 +106,7 @@ FLAGS
       --profile NAME  Use another account: ~/.local/share/yo/profiles/NAME (YO_PROFILE)
       --state DIR   Account folder (YO_STATE; default ~/.local/share/yo); overrides --profile
       --hub URL     Hub (YO_HUB; default https://hub.justyo.app)
-      --direct      Skip Oblivious HTTP (debugging only)
-      --hub-key K…  --trust-root K…  --zk-params P  --ohttp-key C…  Keys to pin (built in for known hubs)
+      --trust-root K…  --zk-params P  --ohttp-key C…  Keys to pin (built in for known hubs)
   -h, --help        Show help
   -V, --version     Show the version
 
@@ -142,12 +144,76 @@ fn styled(text: &str) -> String {
         .join("\n")
 }
 
-/// The help of one command: its line of the help, with the usage.
+/// How each command is called, a line per form. None for what only Yo itself calls.
+fn usage(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "send" => {
+            "yo send NAME|USER|group:ID [--photo JPEG]\nyo send NAME|USER|group:ID --media -   (the reference on stdin)\n\
+             yo send NAME|USER [--photo JPEG | --media -] --as-request\n\n\
+             --as-request  After yo listen said \"not_sent\": sends the Yo to them as a request, with whatever else still\n\
+             \x20             waits for them. Yo's server then sees who it is from, which it never does otherwise. Only\n\
+             \x20             for one person, not for a group. An agent or script uses it only when the person asked\n\
+             \x20             for exactly this, never by itself."
+        }
+        "friends" => "yo friends [list]\nyo friends add|remove NAME",
+        "groups" => {
+            "yo groups [list]\nyo groups create NAME MEMBER…\nyo groups rename ID NAME\n\
+             yo groups add|remove ID MEMBER…\nyo groups leave|accept ID"
+        }
+        "requests" => "yo requests [list]\nyo requests accept|decline|block NAME\nyo requests on|off",
+        "block" | "unblock" => "yo block NAME\nyo unblock NAME",
+        "whois" => "yo whois NAME",
+        "listen" => {
+            "yo listen [--manual-ack] [--drain-media]\n\n\
+             \"not_sent\" says that a Yo was given up and did not arrive: their key had changed and the new one never came.\n\
+             No reason is known. To send it all the same: yo send NAME --as-request (see yo help send first, as Yo's\n\
+             server then sees who it is from; an agent asks the person)."
+        }
+        "sync" | "inbox" => "yo sync [--wait S] [--drain-media]\nyo inbox",
+        "ack" => "yo ack",
+        "signup" => "yo signup NAME [--human]",
+        "register" => "yo register NAME [--human] [--force]",
+        "signin" => "yo signin --recovery-key [--stateless]   (asks for the key)\nyo signin --link [--stateless]",
+        "signout" => "yo signout [--yes [--local]]",
+        "link" => "yo link [LINK]",
+        "status" => "yo status",
+        "whoami" => "yo whoami",
+        "profiles" => "yo profiles",
+        "devices" => "yo devices [list]\nyo devices remove N",
+        "recovery" => "yo recovery [show]\nyo recovery rotate",
+        "vault" => "yo vault\nyo vault migrate\nyo vault sync",
+        "safety" => "yo safety NAME",
+        "bot" => "yo bot on",
+        "stateless" => "yo stateless\nyo stateless on",
+        "services" => {
+            "yo services [list]\nyo services connect|decline SERVICE CODE\nyo services disconnect SERVICE\n\
+             yo services answer USER connected|refused|ended CODE"
+        }
+        "tui" => "yo tui",
+        "commands" => "yo commands",
+        "doctor" => "yo doctor",
+        "probe" => "yo probe [--timeout-ms N]",
+        "serve" => "yo serve SOCKET --root DIR",
+        "completion" => "yo completion bash|zsh|fish",
+        "version" => "yo version",
+        _ => return None,
+    })
+}
+
+/// The help of one command: its line of the help, if it has one, and how it is called.
 fn command_help(name: &str) -> Option<String> {
-    let line =
-        HELP.lines().find(|l| l.strip_prefix("  ").is_some_and(|l| l.split_whitespace().next() == Some(name)))?;
-    let short = line.trim_start().trim_start_matches(name).trim();
-    Some(format!("{short}\n\nUSAGE\n  yo {name} …\n\nLEARN MORE\n  yo help             All commands\n  yo commands         One command per line"))
+    let usage = usage(name)?.replace('\n', "\n  ");
+    let line = HELP.lines().find(|l| l.strip_prefix("  ").is_some_and(|l| l.split_whitespace().next() == Some(name)));
+    let short = line.map_or(String::new(), |l| format!("{}\n\n", l.trim_start().trim_start_matches(name).trim()));
+    Some(format!("{short}USAGE\n  {usage}\n\nLEARN MORE\n  yo help             All commands\n  yo commands         One command per line"))
+}
+
+/// What a command given wrongly says: where its help is.
+pub fn wrong_usage(name: &str) -> String {
+    match command_help(name) {
+        Some(_) => format!("wrong usage: see yo help {name}"),
+        None => "wrong usage: see yo help".into(),
+    }
 }
 
 /// `yo commands`: every command with what it does, from the help.
@@ -172,16 +238,25 @@ fn commands_list() -> Vec<(String, String, String)> {
 const HELP_OUTPUT: &str = "Output: text on a terminal. Piped, with --json or YO_JSON=1: one JSON value per command on
 stdout (errors as {\"error\",\"retryable\"} on stderr); yo listen prints one JSON line per event:
   {\"type\":\"ready\",\"user\",\"username\"}  {\"type\":\"message\",\"from\",\"group\",\"reply_to\",\"sent_at_ms\",\"content\":\"yo|photo|video\",\"media\"}
-  {\"type\":\"new_chat|profile|identity_changed|group_changed|device_added|connection_changed|sent|probe|connect\",...}
+  {\"type\":\"new_chat|profile|identity_changed|group_changed|device_added|connection_changed|sent|probe|connect|decline|disconnect\",...}
+  {\"type\":\"not_sent\",\"user\",\"group\",\"sent_at_ms\",\"content\",\"media\"}  given up, did not arrive: see yo help listen
 friends: [{user,name,handles,blocked}]  send: {sent, waiting, retry_at_ms}  add: {user,username}  status: {user,username,device,bot,hub,listening,...}";
 
 const HELP_EXIT: &str =
     "Exit codes: 0 done · 1 failed (see retryable) · 2 wrong usage · 3 device removed for good: stop ·
-4 no account · 5 hub refused the signature: try again later · 130 stopped (Ctrl-C)";
+4 no account · 5 hub refused the signature: try again later ·
+6 no answer, it may have been done or not (\"outcome\": \"unknown\"): look before you run it again · 130 stopped (Ctrl-C)";
 
-const HELP_ENV: &str = "Environment: YO_PROFILE, YO_STATE, YO_HUB, YO_HUB_KEYS, YO_TRUST_ROOTS, YO_ZK_PARAMS,
-YO_OHTTP_KEYS (lists comma separated), YO_JSON=1, NO_COLOR, YO_HTTP3=0 (HTTP/2 only), YO_SMALL_ENVELOPES=1,
-YO_RECOVERY_LOOKUPS (default 10; a bot raises it), YO_TIMING=1 (timing notes on stderr)";
+const HELP_ENV: &str = "Environment (a flag wins over its variable):
+  YO_PROFILE, YO_STATE  The account, as --profile and --state
+  YO_HUB                The hub, as --hub
+  YO_TRUST_ROOTS, YO_ZK_PARAMS, YO_OHTTP_KEYS  Keys to pin, several with commas (one YO_ZK_PARAMS)
+  YO_JSON=1             JSON output, as --json
+  NO_COLOR              No color, as --no-color
+  YO_HTTP3=0            HTTP/2 only
+  YO_SMALL_ENVELOPES=1  Smaller envelopes; the receiver's app must know them
+  YO_RECOVERY_LOOKUPS   Lookups a day for people with a new phone (default 10; more for a busy bot)
+  YO_TIMING=1           Timing notes on stderr";
 
 /// The words that are commands: anything else as the first word is a friend to send a Yo to.
 const VERBS: &[&str] = &[
@@ -268,7 +343,20 @@ impl Failure {
     }
 
     pub fn json(&self) -> Value {
-        json!({ "error": self.error, "retryable": self.retryable })
+        let mut out = json!({ "error": self.error, "retryable": self.retryable });
+        if self.code == UNKNOWN {
+            out["outcome"] = json!("unknown");
+        }
+        out
+    }
+
+    /// As `json` gave it.
+    pub fn from_json(code: i32, out: &Value) -> Failure {
+        Failure {
+            code,
+            error: out["error"].as_str().unwrap_or("failed").to_owned(),
+            retryable: out["retryable"].as_bool().unwrap_or(false),
+        }
     }
 }
 
@@ -304,6 +392,12 @@ pub fn unauthorized(error: &yo_core::Error) -> bool {
 pub fn reason(error: &yo_core::Error) -> String {
     match error {
         yo_core::Error::Session(_) => "session".into(),
+        yo_core::Error::Clock => "this computer's clock is off".into(),
+        yo_core::Error::Protocol("format") => {
+            "not a Yo name: letters, digits, _ and emoji, up to 16 characters, not starting with _".into()
+        }
+        yo_core::Error::Protocol("sending to oneself" | "oneself") => "that's you".into(),
+        yo_core::Error::Protocol(what @ ("no such group" | "not in this group" | "no vault")) => (*what).into(),
         other => other.to_string(),
     }
 }
@@ -341,7 +435,7 @@ fn main() {
     if let Some(at) = args
         .iter()
         .position(|a| !a.starts_with('-'))
-        .filter(|&i| args[i] == "tui" && (i == 0 || !args[i - 1].starts_with("--") || args[i - 1] == "--direct"))
+        .filter(|&i| args[i] == "tui" && (i == 0 || !args[i - 1].starts_with("--")))
     {
         args.remove(at);
         args.push("tui".into());
@@ -355,7 +449,14 @@ fn main() {
         Ok(parsed) => parsed,
         Err(failure) => std::process::exit(print("", Err(failure))),
     };
-    let globals: Vec<String> = args[..args.len() - command.len()].to_vec();
+    let mut globals: Vec<String> = args[..args.len() - command.len()].to_vec();
+    let given = globals.len();
+    while let Some(at) = globals.iter().step_by(2).position(|flag| flag == account::HUB_KEY) {
+        globals.drain(2 * at..2 * at + 2);
+    }
+    if globals.len() < given {
+        eprintln!("yo: --hub-key is no longer needed and ignored");
+    }
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if tui || command.first().is_some_and(|c| c == "tui") || (command.is_empty() && interactive) {
         std::process::exit(tui::run(&config, &globals));
@@ -426,6 +527,16 @@ fn is_target(word: &str) -> bool {
             && word.trim_start_matches('@').chars().all(|c| c.is_alphanumeric() || "_.-".contains(c)))
 }
 
+/// A send's `--as-request`, wherever it stands but as the name of a file, taken out: whether it was there.
+fn without_as_request(mut args: Vec<&str>) -> (Vec<&str>, bool) {
+    let sends = args.first().is_some_and(|c| *c == "send" || !VERBS.contains(c) && is_target(c));
+    let at = (1..args.len()).find(|&i| sends && args[i] == commands::AS_REQUEST && args[i - 1] != "--photo");
+    if let Some(at) = at {
+        args.remove(at);
+    }
+    (args, at.is_some())
+}
+
 /// The commands of v1 (`friends add`, `services list`, `yo NAME`) as the verbs a listener runs (the old ones, which
 /// stay for bots); the account and system commands here.
 fn dispatch(config: &Config, command: &[String]) -> i32 {
@@ -434,6 +545,7 @@ fn dispatch(config: &Config, command: &[String]) -> i32 {
     let stateless = command.first().is_some_and(|c| c == "signin") && command.iter().any(|w| w == "--stateless");
     let args: Vec<&str> = command.iter().map(String::as_str).filter(|w| !(stateless && *w == "--stateless")).collect();
     let words = |w: &[&str]| -> Vec<String> { w.iter().map(|s| s.to_string()).collect() };
+    let (args, as_request) = without_as_request(args);
     let internal: Vec<String> = match args.as_slice() {
         ["help", "output"] => return text(HELP_OUTPUT),
         ["help", "exit-codes"] => return text(HELP_EXIT),
@@ -476,7 +588,7 @@ fn dispatch(config: &Config, command: &[String]) -> i32 {
         ["signout"] | ["signout", "--yes"] | ["signout", "--yes", "--local"] => {
             if args.len() == 1 {
                 if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-                    return print("", Err(Failure::usage("piped: use yo signout --yes")));
+                    return print("", Err(Failure::usage("not on a terminal: use yo signout --yes")));
                 }
                 eprintln!("{} [y/N]", account::SIGNOUT_PROMPT);
                 let mut answer = String::new();
@@ -494,7 +606,7 @@ fn dispatch(config: &Config, command: &[String]) -> i32 {
         ["signin", "--recovery-key", key @ ..] => {
             let key = match key {
                 [key] => key.to_string(),
-                _ => match signin::read_secret("Recovery key: ") {
+                _ => match signin::read_secret("Recovery Key: ") {
                     Ok(key) => key,
                     Err(failure) => return print("", Err(failure)),
                 },
@@ -521,11 +633,17 @@ fn dispatch(config: &Config, command: &[String]) -> i32 {
         ["services", "answer", rest @ ..] => [vec!["service-answer".to_string()], words(rest)].concat(),
         ["services", rest @ ..] => words(rest),
         ["inbox"] => words(&["sync"]),
+        // The photo first: the name after it.
+        ["send", flag @ ("--photo" | "--media"), value, to, rest @ ..] => {
+            [words(&["send", to, flag, value]), words(rest)].concat()
+        }
         [name, rest @ ..] if !VERBS.contains(name) && is_target(name) => {
             [vec!["send".to_string(), name.to_string()], words(rest)].concat()
         }
+        _ if as_request => words(&args),
         _ => command.to_vec(),
     };
+    let internal = if as_request { [internal, words(&[commands::AS_REQUEST])].concat() } else { internal };
     let kind = internal.first().cloned().unwrap_or_default();
     if kind == "listen" {
         return listen_or_print(config, &internal);
@@ -571,7 +689,7 @@ fn listen_or_print(config: &Config, command: &[String]) -> i32 {
             Ok(Open::Busy) if started.elapsed() > BUSY_WAIT => {
                 return print(
                     "",
-                    Err(Failure { retryable: true, ..Failure::new("busy: another yo command has this account") }),
+                    Err(Failure { retryable: true, ..Failure::new("busy: another yo command is using this account") }),
                 )
             }
             Ok(Open::Busy) => std::thread::sleep(Duration::from_millis(50)),
@@ -583,35 +701,64 @@ fn listen_or_print(config: &Config, command: &[String]) -> i32 {
 /// A command on the account: here, or in the listener that has the directory.
 pub fn execute(config: &Config, command: &[String]) -> Result<Value, Failure> {
     command.first().ok_or_else(|| Failure::usage(HELP))?;
-    let started = Instant::now();
+    let mut started = Instant::now();
+    let id = once::needs_id(command).then(once::new_id).transpose()?;
+    // Whether a listener had it and gave no answer.
+    let mut handed = false;
+    let answered = |outcome, handed| if handed { once::already_so(command, outcome) } else { outcome };
     loop {
         match account::open(config)? {
             Open::Opened(opened) => {
                 let client = std::sync::Mutex::new(opened.client);
-                let context = commands::Context { client: &client, config, listening: false, emit: &|_| {} };
-                return commands::run(&context, command);
+                let id = id.as_deref();
+                let context = commands::Context { client: &client, config, listening: false, id, emit: &|_| {} };
+                return answered(once::run(&context, command), handed);
             }
-            Open::Busy => {
-                if let Some(outcome) = forward(config, command) {
-                    return outcome;
+            Open::Busy => match forward(config, id.as_deref(), command) {
+                Forwarded::Answer(outcome) => return answered(outcome, handed),
+                Forwarded::NotTaken => {}
+                // Again, under its id if it needs one: with its time to wait anew, however long the listener had it.
+                Forwarded::NoAnswer => {
+                    if !std::mem::replace(&mut handed, true) {
+                        started = Instant::now();
+                    }
                 }
-            }
+                // A listener of before ids. What went to one that knows them already is not given to it.
+                Forwarded::NoIds if handed => return Err(once::unknown()),
+                Forwarded::NoIds => match forward(config, None, command) {
+                    Forwarded::Answer(outcome) => return outcome,
+                    Forwarded::NotTaken => {}
+                    Forwarded::NoAnswer | Forwarded::NoIds => return Err(once::unknown()),
+                },
+            },
+        }
+        if started.elapsed() > BUSY_WAIT && handed && id.is_some() {
+            return Err(once::unknown());
         }
         if started.elapsed() > BUSY_WAIT {
-            return Err(Failure { retryable: true, ..Failure::new("busy: another yo command has this account") });
+            return Err(Failure { retryable: true, ..Failure::new("busy: another yo command is using this account") });
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The one name of a sign-up and its flags, on either side of it; none for anything else.
+fn name_and_flags<'a>(rest: &[&'a str]) -> Option<(&'a str, Vec<&'a str>)> {
+    let (flags, names): (Vec<&str>, Vec<&str>) = rest.iter().partition(|w| w.starts_with('-'));
+    let known = flags.iter().all(|f| matches!(*f, "--force" | "--bot" | "--human"));
+    match names[..] {
+        [name] if known => Some((name, flags)),
+        _ => None,
     }
 }
 
 /// `signup NAME [--human] [--force]` (and `register`, the bots' verb, which makes no backup): the account, marked
 /// as a bot unless `--human`; `signup` then makes its backup under a new recovery key, shown once.
 fn signup(config: &Config, rest: &[&str], backup: bool) -> i32 {
-    let usage = if backup { "usage: yo signup NAME [--human]" } else { "usage: yo register NAME [--human] [--force]" };
-    let [username, flags @ ..] = rest else { return print("", Err(Failure::usage(usage))) };
-    if !flags.iter().all(|f| matches!(*f, "--force" | "--bot" | "--human")) {
-        return print("", Err(Failure::usage(usage)));
-    }
+    let Some((username, flags)) = name_and_flags(rest) else {
+        let usage = usage(if backup { "signup" } else { "register" }).unwrap_or_default();
+        return print("", Err(Failure::usage(format!("usage: {usage}"))));
+    };
     // `register` (the bots' verb) leaves it all to the hub's registration.
     if let Err(failure) = if backup { name_ok(config, username) } else { Ok(()) } {
         return print("", Err(failure));
@@ -654,7 +801,7 @@ pub fn signup_run(config: &Config, username: &str, human: bool, force: bool, bac
         match account::register(config, username, force)? {
             Open::Opened(opened) => {
                 let client = std::sync::Mutex::new(opened.client);
-                let context = commands::Context { client: &client, config, listening: false, emit: &|_| {} };
+                let context = commands::Context { client: &client, config, listening: false, id: None, emit: &|_| {} };
                 if !human {
                     // Registered already: say so, so the marker is set again rather than the name lost.
                     if let Err(failure) = commands::run(&context, &["bot".into(), "on".into()]) {
@@ -675,7 +822,10 @@ pub fn signup_run(config: &Config, username: &str, human: bool, force: bool, bac
                 return Ok(out);
             }
             Open::Busy if started.elapsed() > BUSY_WAIT => {
-                return Err(Failure { retryable: true, ..Failure::new("busy: another yo command has this account") })
+                return Err(Failure {
+                    retryable: true,
+                    ..Failure::new("busy: another yo command is using this account")
+                })
             }
             Open::Busy => std::thread::sleep(Duration::from_millis(50)),
         }
@@ -701,14 +851,13 @@ fn profiles() -> Value {
 /// What may be wrong: the directory, the pins, the account, a listener.
 fn doctor(config: &Config) -> Value {
     let hub = config.hub.clone().unwrap_or_default();
-    let ohttp = config.direct || !config.ohttp_keys.is_empty() || !yo_core::ohttp::pinned(&hub).is_empty();
+    let ohttp = !config.ohttp_keys.is_empty() || !yo_core::ohttp::pinned(&hub).is_empty();
     let status = execute(config, &["status".into()]);
     let check = |name: &str, ok: bool, detail: String| json!({ "check": name, "ok": ok, "detail": detail });
     let checks = vec![
         check("state", config.state.is_dir(), config.state.display().to_string()),
         check("hub", !hub.is_empty(), hub.clone()),
-        check("ohttp", ohttp, if config.direct { "off (--direct)".into() } else { "on".into() }),
-        check("hub keys", !config.hub_keys.is_empty(), format!("{} pinned", config.hub_keys.len())),
+        check("ohttp", ohttp, if ohttp { "on" } else { "no key for this hub (--ohttp-key)" }.into()),
         check("trust roots", !config.trust_roots.is_empty(), format!("{} pinned", config.trust_roots.len())),
         check("group params", config.zk_params.is_some(), String::new()),
         match &status {
@@ -723,24 +872,37 @@ fn doctor(config: &Config) -> Value {
     json!({ "checks": checks })
 }
 
-/// Runs the command in the listener that has the directory, if one answers.
-pub fn forward(config: &Config, command: &[String]) -> Option<Result<Value, Failure>> {
-    let mut stream = UnixStream::connect(config.control()).ok()?;
-    let request = json!(command).to_string() + "\n";
-    stream.write_all(request.as_bytes()).ok()?;
+/// What became of a command given to a listener.
+pub enum Forwarded {
+    Answer(Result<Value, Failure>),
+    /// No listener took it.
+    NotTaken,
+    /// One took it and ended, or its answer cannot be read: it may have been carried out.
+    NoAnswer,
+    /// The listener knows no ids (one of before): it did nothing.
+    NoIds,
+}
+
+/// Runs the command in the listener that has the directory, if one answers: with its id, or its words alone.
+pub fn forward(config: &Config, id: Option<&str>, command: &[String]) -> Forwarded {
+    let Ok(stream) = UnixStream::connect(config.control()) else { return Forwarded::NotTaken };
+    let request = match id {
+        Some(id) => json!({ "id": id, "command": command }),
+        None => json!(command),
+    };
+    let _ = (&stream).write_all(format!("{request}\n").as_bytes());
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    let answer: Value = serde_json::from_str(&line).ok()?;
+    let read = BufReader::new(&stream).read_line(&mut line);
+    let Some(answer) = read.ok().and_then(|_| serde_json::from_str::<Value>(&line).ok()) else {
+        return Forwarded::NoAnswer;
+    };
     let code = answer["code"].as_i64().unwrap_or(FAILED as i64) as i32;
     let out = answer["out"].clone();
-    Some(match code {
-        0 => Ok(out),
-        _ => Err(Failure {
-            code,
-            error: out["error"].as_str().unwrap_or("failed").to_owned(),
-            retryable: out["retryable"].as_bool().unwrap_or(false),
-        }),
-    })
+    // A listener of before reads a request with an id as none of its commands.
+    if id.is_some() && code == USAGE && out["error"].as_str().is_some_and(|e| e.starts_with("not here: ")) {
+        return Forwarded::NoIds;
+    }
+    Forwarded::Answer(if code == 0 { Ok(out) } else { Err(Failure::from_json(code, &out)) })
 }
 
 #[cfg(test)]
@@ -757,6 +919,58 @@ mod tests {
         let busy = Failure::from(yo_core::Error::Refused(503));
         assert_eq!((busy.code, busy.retryable), (FAILED, true));
         assert!(!Failure::from(yo_core::Error::Refused(404)).retryable);
+    }
+
+    #[test]
+    fn errors_are_words_for_a_person() {
+        assert!(reason(&yo_core::Error::Protocol("format")).starts_with("not a Yo name: "));
+        assert_eq!(reason(&yo_core::Error::Protocol("no such group")), "no such group");
+        assert_eq!(wrong_usage("send"), "wrong usage: see yo help send");
+        assert_eq!(wrong_usage("connect"), "wrong usage: see yo help");
+    }
+
+    #[test]
+    fn every_command_of_the_help_says_how_it_is_called() {
+        for (_, name, short) in commands_list() {
+            let help = command_help(&name).unwrap_or_else(|| panic!("no usage: {name}"));
+            assert!(help.contains(&short) && help.contains(&format!("\n  yo {name}")), "{help}");
+            assert!(!help.contains(&format!("yo {name} …")), "{help}");
+        }
+        assert!(command_help("signup").unwrap().contains("  yo signup NAME [--human]\n"));
+        assert!(command_help("svc").is_none());
+    }
+
+    #[test]
+    fn a_sign_up_takes_its_flags_on_either_side_of_the_name() {
+        for words in [["--human", "anna"], ["anna", "--human"]] {
+            assert_eq!(name_and_flags(&words), Some(("anna", vec!["--human"])));
+        }
+        assert_eq!(name_and_flags(&["--force", "anna", "--human"]), Some(("anna", vec!["--force", "--human"])));
+        assert_eq!(name_and_flags(&["anna"]), Some(("anna", vec![])));
+        for wrong in [&[][..], &["--human"], &["anna", "ben"], &["anna", "--humn"]] {
+            assert_eq!(name_and_flags(wrong), None, "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_send_takes_as_request_anywhere_and_no_other_command_does() {
+        for words in ["send anna --as-request", "send --as-request anna", "anna --as-request"] {
+            let (rest, asked) = without_as_request(words.split(' ').collect());
+            assert!(asked && !rest.contains(&"--as-request") && rest.contains(&"anna"), "{words}");
+        }
+        let photo = without_as_request(vec!["send", "--as-request", "--photo", "x.jpg", "anna"]);
+        assert_eq!(photo, (vec!["send", "--photo", "x.jpg", "anna"], true));
+        for words in
+            [vec!["send", "anna"], vec!["send", "anna", "--photo", "--as-request"], vec!["add", "--as-request"]]
+        {
+            assert_eq!(without_as_request(words.clone()), (words, false));
+        }
+        let help = command_help("send").unwrap();
+        assert!(
+            help.contains("server then sees who it is from") && help.contains("only when the person asked"),
+            "{help}"
+        );
+        assert!(command_help("listen").unwrap().contains("--as-request"));
     }
 
     #[test]

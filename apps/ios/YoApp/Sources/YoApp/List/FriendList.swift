@@ -27,6 +27,8 @@ struct FriendList: View {
     var each: [String: [Bool]] = [:]
     /// The bars last told "Not Sent · Tap to Retry" (`syncUnsent`).
     var unsent: Set<String> = []
+    /// The bars last told "Not Delivered" (`syncUndelivered`).
+    var undelivered: Set<String> = []
   }
   @State var listMedia = MediaInputCache()
   @State var listModel = DeleteNotice.shared.model
@@ -86,7 +88,10 @@ struct FriendList: View {
 
   @State var blocking: (friend: Friend, reported: Bool)?
   @State var leaving: Friend?
-  @State var emptyGroup: Friend?
+  /// The friend "Remove NAME?" asks about (`removingNow`).
+  @State var removing: Friend?
+  @State var emptyGroup = EmptyGroup()
+  @State var undelivered: Undelivered?
   @State var hintShown = false
   /// Contacts whose new key waits for a confirmation (verified before): only they get "Confirm New Key".
   @State var unconfirmed: Set<String> = []
@@ -221,14 +226,23 @@ struct FriendList: View {
   var asking: some View {
     navigation
       .alert(
-      "Leave \(leaving.map { listBarTitle(name: $0.name, group: true, bot: false) } ?? "")?",
+      leaving.map { leaveWords($0).title } ?? "",
       isPresented: $leaving.isPresent, presenting: leaving
     ) { bar in
-      Button("Leave", role: .destructive) { leave(bar) }
+      Button(leaveWords(bar).action, role: .destructive) { leave(bar) }
       Button("Cancel", role: .cancel) {}
-    } message: { _ in
-      Text("You won’t get its Yos any more. A member can add you again.")
+    } message: { bar in
+      Text(leaveWords(bar).message)
     }
+    .alert(
+      tr("Remove %@?", removingNow.map { listBarTitle(name: $0.name, group: false, bot: $0.bot) } ?? ""),
+      isPresented: Binding(get: { removingNow != nil }, set: { if !$0 { removing = nil } }), presenting: removingNow
+    ) { friend in
+      Button(tr("Remove"), role: .destructive) { remove(friend) }
+      Button(tr("Cancel"), role: .cancel) {}
+    }
+    // Gone from the list meanwhile (removed or blocked on another device): the question goes with them, for good.
+    .onChange(of: removing != nil && removingNow == nil) { _, gone in if gone { removing = nil } }
     .alert(
       inviting?.name ?? "", isPresented: $inviting.isPresent, presenting: inviting
     ) { invitation in
@@ -254,12 +268,21 @@ struct FriendList: View {
     }
     .alert(
       productText(text: .groupEmpty, lang: .english),
-      isPresented: $emptyGroup.isPresent, presenting: emptyGroup
+      isPresented: $emptyGroup.asked.isPresent, presenting: emptyGroup.asked
     ) { bar in
-      Button("Delete Group", role: .destructive) { deleteEmpty(bar) }
+      Button("Delete Group", role: .destructive) { leave(bar) }
       Button("Cancel", role: .cancel) {}
     } message: { bar in
       Text("Nobody else is in \(bar.name) any more. Delete it?")
+    }
+    .alert(
+      undelivered?.words.title ?? "", isPresented: $undelivered.isPresent, presenting: undelivered
+    ) { asked in
+      Button(asked.words.asRequest) { sendAgain(asked, asRequest: true) }.accessibilityIdentifier("undelivered.request")
+      Button(asked.words.again) { sendAgain(asked, asRequest: false) }.accessibilityIdentifier("undelivered.again")
+      Button(asked.words.cancel, role: .cancel) {}.accessibilityIdentifier("undelivered.cancel")
+    } message: { asked in
+      Text(asked.words.text)
     }
   }
 
@@ -269,6 +292,7 @@ struct FriendList: View {
       do {
         try await Hub.run { try client.connectService(service: request.service, code: request.code) }
         Haptic.tap()
+        await accounts.takeStorage(into: friends)  // on the list at once, and kept with its name
       } catch {
         Problems.shared.report(error)
       }
@@ -298,7 +322,7 @@ struct FriendList: View {
             "accept \(bar.group == nil ? "contact" : "group", privacy: .public): \(String(describing: error), privacy: .public)")
         }
         guard let events else { showSent(to: bar, "Not Accepted"); return }
-        await inbox.absorb(events, client: client, friends: friends)
+        await inbox.absorb(events, client: client, accounts: accounts, friends: friends)
         let acceptedUser = bar.user
         if let (requests, contact) = try? await Hub.run({
           (Set(try client.requestUsers()), try acceptedUser.flatMap { try client.contact(user: $0) })
@@ -306,11 +330,16 @@ struct FriendList: View {
           if let contact { inbox.noteContact(contact, client: client) }
           friends.markRequests(requests)
         }
-        if let groups = try? await Hub.run({ try client.groups() }) { friends.takeGroups(groups) }
+        await inbox.readGroups(client: client, accounts: accounts, friends: friends)
         guard client === accounts.client else { return }
         await yoNow(bar)  // accepting sends a Yo
       } else if let group = bar.group {
-        await leaveGroup(group, client: client)
+        do {
+          try await leaveGroup(group, client: client)
+        } catch {
+          if client === accounts.client { Problems.shared.report(error) }
+        }
+        await readGroups(client)
       } else {
         do {
           try await Hub.run { try client.decline(who: bar.target) }
@@ -739,7 +768,7 @@ struct FriendList: View {
         guard recordingFor == friend else { return }
         recordingChanged(nil)
         Task {
-          if let file = await camera.stopVideo() { Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: file) } }
+          if case .file(let file) = await camera.stopVideo() { Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: file) } }
         }
       },
       holdDrag: { recordZoom(friend, y: $0, bar: $1, height: $2) },
@@ -762,10 +791,14 @@ struct FriendList: View {
       mirrored: leftHanded,
       activity: lastActivity(for: friend),
       began: { if swiped != friend.key { withAnimation(.snappy) { swiped = nil } } },
-      // A group swipes open to Leave alone, the menu's own Leave with its confirmation; Yo has no group blocking.
+      // A group swipes open to Leave alone (Delete with nobody else in it); Yo has no group blocking. Both ask first,
+      // as the menu does.
       block: friend.group == nil ? { blocking = (friend, false) } : nil,
-      removeTitle: friend.group == nil ? "Trash" : "Leave",
-      remove: { if friend.group == nil { remove(friend) } else { withAnimation(.snappy) { swiped = nil }; leaving = friend } }
+      removeTitle: friend.group == nil ? "Trash" : leaveWords(friend).action,
+      remove: {
+        withAnimation(.snappy) { swiped = nil }
+        if friend.group == nil { removing = friend } else { leaving = friend }
+      }
     ) {
       VStack(spacing: 0) {
         // The bar itself lifts on a long press (a separate preview got the menu's inset platter), with its own colour
@@ -846,12 +879,14 @@ struct FriendList: View {
         newGroupName = friend.name
         renaming = friend
       }
-      Button("Leave \(listBarTitle(name: friend.name, group: true, bot: false))", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+      Button(
+        leaveWords(friend).menu, systemImage: friend.alone ? "trash" : "rectangle.portrait.and.arrow.right", role: .destructive
+      ) {
         leaving = friend
       }
     } else {
       blockMenu(for: friend)
-      Button("Remove", systemImage: "trash", role: .destructive) { remove(friend) }
+      Button("Remove", systemImage: "trash", role: .destructive) { removing = friend }
     }
   }
 
@@ -883,11 +918,12 @@ struct FriendList: View {
         Problems.shared.report(error)
         return
       }
-      await inbox.absorb(events, client: client, friends: friends)
-      if let groups = try? await Hub.run({ try client.groups() }) { friends.takeGroups(groups) }
+      await inbox.absorb(events, client: client, accounts: accounts, friends: friends)
+      await inbox.readGroups(client: client, accounts: accounts, friends: friends)
       let renamed = friends.all.first { $0.group == id } ?? bar
       await GroupNotice.send(
-        [.user(GroupNotice.me(accounts)), " renamed the group to ", .group(renamed.name)], to: renamed, accounts: accounts, outbox: outbox)
+        [.user(GroupNotice.me(accounts)), " renamed the group to ", .group(renamed.name)], to: renamed, from: client,
+        accounts: accounts, outbox: outbox)
     }
   }
 
@@ -898,39 +934,59 @@ struct FriendList: View {
     return cut
   }
 
+  /// Signed out meanwhile: it still goes to the hub as far as that account's client is open (asked for and confirmed),
+  /// and nothing of it comes to the account in now.
   func leave(_ bar: Friend) {
     guard let id = bar.group, let client = accounts.client else { return }
+    emptyGroup.leave(bar.target)
     Task {
-      // "LEO left" first, and out only once it went (at most half a minute): a member who left sends nothing.
-      if let notice = await GroupNotice.send([.user(GroupNotice.me(accounts)), " left ", .group(bar.name)], to: bar, accounts: accounts, outbox: outbox) {
-        for _ in 0..<60 where outbox.isWaiting(notice) { try? await Task.sleep(for: .milliseconds(500)) }
+      defer { emptyGroup.ended(bar.target) }
+      do {
+        try await LeaveGroup.run {
+          let asked = try await Hub.run { try client.leavingGroup(group: id) }
+          await inbox.absorb(asked.events, client: client, accounts: accounts, friends: friends)
+          return asked.how
+        } tell: {
+          // "LEO left" first, and out only once it went (at most half a minute): a member who left sends nothing.
+          if let notice = await GroupNotice.send(
+            [.user(GroupNotice.me(accounts)), " left ", .group(bar.name)], to: bar, from: client, accounts: accounts,
+            outbox: outbox) {
+            for _ in 0..<60 where outbox.isWaiting(notice) { try? await Task.sleep(for: .milliseconds(500)) }
+          }
+        } leave: {
+          try await leaveGroup(id, client: client)
+        }
+      } catch {
+        if client === accounts.client { Problems.shared.report(error) }  // the group stays
       }
-      await leaveGroup(id, client: client)
+      await readGroups(client)
     }
   }
 
-  /// Out of a group at the hub, then the list as the core has it; a failure is said, the group stays.
-  func leaveGroup(_ id: String, client: YoClient) async {
-    do {
-      let events = try await Hub.run { try client.leaveGroup(group: id) }
-      await inbox.absorb(events, client: client, friends: friends)
-    } catch {
-      Problems.shared.report(error)
-    }
-    if let groups = try? await Hub.run({ try client.groups() }) { withAnimation(.snappy) { friends.takeGroups(groups) } }
+  func leaveWords(_ bar: Friend) -> LeaveGroup.Words {
+    LeaveGroup.Words(bar: listBarTitle(name: bar.name, group: true, bot: false), alone: bar.alone)
   }
 
-  /// A group of this account alone, deleted: left without a picture (nobody would see it), its bar gone.
-  func deleteEmpty(_ bar: Friend) {
-    guard let id = bar.group, let client = accounts.client else { return }
-    Task { await leaveGroup(id, client: client) }
+  /// Out of a group at the hub.
+  func leaveGroup(_ id: String, client: YoClient) async throws {
+    let events = try await Hub.run { try client.leaveGroup(group: id) }
+    await inbox.absorb(events, client: client, accounts: accounts, friends: friends)
   }
 
+  /// The list's groups as the core has them, a bar gone from it animated.
+  func readGroups(_ client: YoClient) async {
+    await inbox.readGroups(client: client, accounts: accounts, friends: friends) { take in withAnimation(.snappy, take) }
+  }
+
+  /// The friend asked about as the list has them now; nil once they are gone from it.
+  var removingNow: Friend? {
+    removing.flatMap { asked in friends.shown.first { $0.key == asked.key } }
+  }
+
+  /// Said yes to "Remove NAME?": gone at once, here and from the account's storage.
   func remove(_ friend: Friend) {
-    withAnimation(.snappy) {
-      swiped = nil
-      publish(listModel.delete(now: listNow, id: friend.key.uuidString))
-    }
+    if let user = friend.user { inbox.undelivered.forget(user) }
+    withAnimation(.snappy) { friends.remove(friend) }
   }
 
   func report(_ friend: Friend, _ reason: ReportReason) {

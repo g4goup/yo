@@ -9,9 +9,13 @@ import android.hardware.camera2.CameraManager
 import androidx.camera.camera2.Camera2Config
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraXConfig
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -67,29 +71,36 @@ class YoWork(context: Context, parameters: WorkerParameters) : CoroutineWorker(c
         val repo = applicationContext.repository
         val state = repo.state.first { !it.loading }
         if (state.broken) {
-            if (inputData.getBoolean("urgent", false)) repo.pushFallback("stateBroken")
+            if (inputData.getBoolean("urgent", false)) repo.pushFallback(state.brokenCode)
             return@withContext Result.failure()
         }
         if (state.username == null) return@withContext Result.success()
+        val began = repo.sessions.now
         try {
             when (inputData.getString("action")) {
-                "token" -> when (val token = Push.token(applicationContext)) {
-                    null -> if (BuildConfig.FLOSS) repo.clearPush()
-                    else -> if (repo.registerPush(token)) Push.accepted(applicationContext, token)
+                "token" -> {
+                    val taken = repo.push.send()
+                    if (taken != null) Push.accepted(applicationContext, taken)
+                    else if (repo.pushRefused.value) Push.refused(applicationContext)
                 }
                 "inbox" -> syncWithRetries(repo)
-                "send" -> repo.sendWidgetYo(inputData.getString("friend"), inputData.getString("account"), inputData.getBoolean("latest", false))
+                "send" -> repo.sendWidgetYo(id, inputData.getString("friend"), inputData.getString("account"), inputData.getBoolean("latest", false),
+                    unknown = mayHaveGone(runAttemptCount, inputData.getLong("at", 0), System.currentTimeMillis()))
+                // floss: fetches as a wake would. A Yo that waited here shows that the push app wakes Yo no more.
+                "check" -> { repo.syncPush(); Push.check(applicationContext) }
+                "look" -> Push.look(applicationContext)
                 "seen" -> inputData.getString("friend")?.let { repo.markSeenFromNotification(it, inputData.getString("account")) }
+                "shade" -> repo.notificationsSettled()
                 else -> return@withContext Result.failure()
             }
             Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (_: YoException.Replaced) {
-            repo.signOut(replaced = true)
+            if (began != null) repo.signOut(replaced = true, only = began.id)
             Result.failure()
         } catch (e: Exception) {
-            if (runAttemptCount == 0 && inputData.getBoolean("urgent", false)) repo.pushFallback(fallbackCode(e))
+            if (runAttemptCount == 0 && inputData.getBoolean("urgent", false)) repo.pushFallback(fallbackCode(e), began)
             if (runAttemptCount < 4) Result.retry() else Result.failure()
         }
     }
@@ -124,25 +135,50 @@ class YoWork(context: Context, parameters: WorkerParameters) : CoroutineWorker(c
         }
 
         fun enqueue(context: Context, action: String, friend: String? = null, account: String? = null,
-                    urgent: Boolean = false, expedited: Boolean = false, latest: Boolean = false) {
+                    urgent: Boolean = false, expedited: Boolean = false, latest: Boolean = false): java.util.UUID {
             val builder = OneTimeWorkRequestBuilder<YoWork>()
-                .setInputData(workDataOf("action" to action, "friend" to friend, "account" to account, "urgent" to urgent, "latest" to latest))
+                .setInputData(workDataOf("action" to action, "friend" to friend, "account" to account, "urgent" to urgent, "latest" to latest,
+                    "at" to System.currentTimeMillis()))
             if (expedited) builder.setExpedited(androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             val manager = WorkManager.getInstance(context)
+            val work = builder.build()
             when (action) {
-                "send" -> manager.enqueue(builder.build())
+                "send" -> manager.enqueue(work)
                 // The newest token request replaces one still waiting: appended, it waited behind a retry that
                 // WorkManager timed by the wall clock, and after the clock was set back (hours ahead before) the hub
                 // got no token, so no push, for those hours. Asking for the token again is harmless.
-                "token" -> manager.enqueueUniqueWork("yo-token", ExistingWorkPolicy.REPLACE, builder.build())
+                "token" -> manager.enqueueUniqueWork("yo-token", ExistingWorkPolicy.REPLACE, work)
                 // The same for a push's inbox pass: one waiting (a retry WorkManager times by the wall clock, and
                 // after the clock was set back and a restart, for hours: no Yo was notified meanwhile) is replaced
                 // and the new one runs now; one running is followed, not cut (what it took in would go unnotified).
                 "inbox" -> manager.enqueueUniqueWork("yo-inbox", inboxPolicy(runCatching {
                     manager.getWorkInfosForUniqueWork("yo-inbox").get(2, TimeUnit.SECONDS).map { it.state }
-                }.getOrNull()), builder.build())
-                else -> manager.enqueueUniqueWork("yo-$action", ExistingWorkPolicy.APPEND_OR_REPLACE, builder.build())
+                }.getOrNull()), work)
+                else -> manager.enqueueUniqueWork("yo-$action", ExistingWorkPolicy.APPEND_OR_REPLACE, work)
             }
+            return work.id
+        }
+
+        /** A tap's work that ran before (stopped, or Yo ended in it), so long ago that the core may have forgotten its number (it
+         *  keeps one for an hour at least): without one there, nobody knows whether its Yo went. */
+        internal fun mayHaveGone(attempt: Int, at: Long, now: Long) = attempt > 0 && now - at !in 0..55 * 60_000L
+
+        /** floss, with a push app: the inbox is looked at once an hour, for a push app that went quiet. */
+        fun enqueueCheck(context: Context) {
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork("yo-check", ExistingPeriodicWorkPolicy.KEEP,
+                PeriodicWorkRequestBuilder<YoWork>(1, TimeUnit.HOURS)
+                    .setInitialDelay(1, TimeUnit.HOURS)
+                    .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+                    .setInputData(workDataOf("action" to "check")).build())
+        }
+
+        fun cancelCheck(context: Context) { WorkManager.getInstance(context).cancelUniqueWork("yo-check") }
+
+        /** `Push.look` in [delayMs]; [again]: from the look running now, which a replacement would cut off. */
+        fun enqueueLook(context: Context, delayMs: Long, again: Boolean) {
+            WorkManager.getInstance(context).enqueueUniqueWork("yo-look", if (again) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE,
+                OneTimeWorkRequestBuilder<YoWork>().setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                    .setInputData(workDataOf("action" to "look")).build())
         }
 
         /** How a push's inbox pass joins the ones there ([states], null if unknown): after one running, else instead. */
@@ -151,3 +187,9 @@ class YoWork(context: Context, parameters: WorkerParameters) : CoroutineWorker(c
             else ExistingWorkPolicy.REPLACE
     }
 }
+
+/** F-Droid: the hub takes no UnifiedPush address (its app has it off), or not this one: `400` (spec 4.2). */
+internal fun pushRefused(e: YoException): Boolean = BuildConfig.FLOSS && e is YoException.Refused && e.status.toInt() == 400
+
+/** What wakes Yo now: the push app, its own connection, or neither (then a notification asks to open Yo). */
+internal enum class Way { PUSH, CONNECTION, NONE }

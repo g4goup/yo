@@ -50,25 +50,56 @@ final class Push {
   /// APNs' answers so far (a token or a failure), for `renew` to wait for the next one.
   @ObservationIgnored private var answers = 0
   @ObservationIgnored private var refusal: Error?
-  private(set) var renewing = false
+  /// One registration at a time, whoever starts it.
+  private let turn = PushTurn()
+  var renewing: Bool { turn.renewing }
 
   /// Settings › Status › Renew Push Registration (as Signal's): the token asked of APNs again and sent to the hub even
-  /// if the hub has it. Throws what failed (APNs, the connection, the hub) for the red banner.
-  func renew(_ accounts: AccountStore) async throws {
-    guard !renewing, let client = accounts.client, let userID = accounts.account?.userID else { return }
-    renewing = true
-    defer { renewing = false }
-    let before = answers
-    refusal = nil
-    UIApplication.shared.registerForRemoteNotifications()
-    for _ in 0..<100 where answers == before { try await Task.sleep(for: .milliseconds(100)) }
-    if let refusal { throw refusal }
-    guard let token else { throw YoError.Network(message: "no push token") }
+  /// if the hub has it. Whether it was registered: not without an account, nor while another renewal runs. Throws what
+  /// failed (APNs, the connection, the hub) for the red banner.
+  func renew(_ accounts: AccountStore) async throws -> Bool {
+    try await turn.renew {
+      guard let userID = accounts.account?.userID else { return false }
+      let session = accounts.session
+      let before = answers
+      refusal = nil
+      UIApplication.shared.registerForRemoteNotifications()
+      for _ in 0..<100 where answers == before { try await Task.sleep(for: .milliseconds(100)) }
+      if let refusal { throw refusal }
+      guard token != nil else { throw YoError.Network(message: "no push token") }
+      do {
+        let taken = try await turn.deliver({ accounts.session == session ? token : nil }) {
+          try await put($0, session, userID, accounts)
+        }
+        return taken != nil && accounts.session == session
+      } catch where accounts.session != session {
+        return false  // signed out meanwhile
+      }
+    }
+  }
+
+  /// In its turn only (`turn`): the token to the hub, and that it has it. On the client there is then, and once more if
+  /// that one closed; of an account signed out meanwhile nothing is noted (`forget` stays).
+  private func put(_ token: String, _ session: Int, _ userID: Data, _ accounts: AccountStore) async throws {
     let platform = Self.platform
-    try await Hub.run { try client.setPush(platform: platform, token: token) }
-    sent[userID.base64EncodedString()] = token
-    sentTo = client
-    UserDefaults.standard.set(sent, forKey: Self.sentKey)
+    var again = true
+    while accounts.session == session {
+      let open = await accounts.clientSoon(seconds: 5, while: { accounts.session == session })
+      guard accounts.session == session else { return }
+      guard let client = open else { throw YoError.Closed }
+      do {
+        try await Hub.run { try client.setPush(platform: platform, token: token) }
+      } catch YoError.Closed where again {
+        again = false
+        _ = await accounts.reopenClosed()
+        continue
+      }
+      guard accounts.session == session else { return }
+      sent[userID.base64EncodedString()] = token
+      sentTo = client
+      UserDefaults.standard.set(sent, forKey: Self.sentKey)
+      return
+    }
   }
 
   /// What a registration carries; without a token yet 0 and empty (`send` sends it later).
@@ -85,20 +116,20 @@ final class Push {
   /// tries have ended without it (`PushResend`).
   func send(_ accounts: AccountStore, onReturn: Bool = false) async {
     guard let client = accounts.client, let userID = accounts.account?.userID else { return }
-    let user = userID.base64EncodedString()
+    let (user, session) = (userID.base64EncodedString(), accounts.session)
     guard PushResend.due(token: token, taken: sent[user], sameClient: sentTo === client, running: sending,
-      onReturn: onReturn), let token
+      onReturn: onReturn)
     else { return }
     sending += 1
     defer { sending -= 1 }
-    let platform = Self.platform
     for wait in [5, 30, 120, 600] {
       do {
-        try await Hub.run { try client.setPush(platform: platform, token: token) }
-        guard client === accounts.client else { return }
-        sent[user] = token
-        sentTo = client
-        UserDefaults.standard.set(sent, forKey: Self.sentKey)
+        // The token there is at each try, not the one of the first: one from before never goes over a newer one.
+        _ = try await turn.deliver({
+          client === accounts.client
+            && PushResend.due(token: token, taken: sent[user], sameClient: sentTo === client, running: 0, onReturn: false)
+            ? token : nil
+        }) { try await put($0, session, userID, accounts) }
         return
       } catch {
         try? await Task.sleep(for: .seconds(wait))

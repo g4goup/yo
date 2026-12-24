@@ -33,11 +33,28 @@ enum MediaStorage {
 
   static func isQuarantined(_ name: String) -> Bool { name.contains(".unreadable-") }
 
+  private static let storageFull = Mutex(StorageFullGate())
+  /// A write found no room (a photo or video here, a received Yo in `Inbox.listen`): said once, until one goes through.
+  static func noRoom() {
+    if storageFull.withLock({ $0.failed() }) { Task { @MainActor in Problems.shared.report(.storageFull) } }
+  }
+  static func hasRoom() {
+    if storageFull.withLock({ $0.written() }) { Task { @MainActor in Problems.shared.resolve(.storageFull) } }
+  }
+
   static func write(_ data: Data, to url: URL, _ protection: Data.WritingOptions) async -> Bool {
     await Task.detached(priority: .utility) {
       do {
         try data.write(to: url, options: [.atomic, protection])
+        hasRoom()
         return true
+      } catch where StorageFullGate.isFull(error) {
+        // The phone's storage full: its state, counted only. Said once ("iPhone Storage Full"), instead of a banner
+        // that names no cause; gone when a write goes through again.
+        CountedErrors.record(domain: (error as NSError).domain, place: "Media.swift write",
+          code: String((error as NSError).code), expected: true)
+        noRoom()
+        return false
       } catch let error as NSError
         where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteNoPermissionError
         && protection.contains(.completeFileProtection)
@@ -56,7 +73,7 @@ enum MediaStorage {
   static func clearAll() async {
     await ReceivedMedia.shared.forgetAll()
     ReceivedMedia.drainWrites()
-    for name in ["Outbox", "Received"] {
+    for name in ["Outbox", "Received", "Undelivered"] {
       try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: name))
     }
     Prefetch.clear()
@@ -163,9 +180,9 @@ struct StoredMedia: Codable, Sendable {
 }
 
 /// Outgoing media, kept on disk until the hub has the blob and the Yo is sent; none is given up, also not one from the
-/// camera: a try that failed keeps it (across restarts too), its bar says "Not Sent · Tap to Retry" (`unsentTo`) and
-/// the banner why (`Problems`); "not now" tries again by itself, a refusal waits for the tap. Uploads run a few
-/// side by side without holding the core; the Yos to each friend go in the order taken, each once its upload and
+/// camera: a try that failed keeps it (across restarts too), the banner says why (`Problems`). "Not now" tries again by
+/// itself, its bar says "Waiting to Send"; a refusal waits for the tap ("Not Sent · Tap to Retry", `unsentTo`). Uploads
+/// run a few side by side without holding the core; the Yos to each friend go in the order taken, each once its upload and
 /// those before it are done. A Yo resent after a crash goes once: the core knows its blob's id.
 @MainActor @Observable
 final class MediaOutbox {
@@ -188,22 +205,38 @@ final class MediaOutbox {
     var singleAttempt: Bool?
     /// Refused for good once: waits for a tap (`retryNow`), never dropped.
     var failed: Bool?
-    /// A try of it did not go: its bar says so until it went.
+    /// Refused, and not tried since the tap to an end: its bar says "Not Sent · Tap to Retry".
     var missed: Bool?
+    /// Tries in a row the hub answered with an error of its own: after the last (`Backoff`) it waits for a tap.
+    var busy: Int?
+    /// Its last try met no connection: it goes as a network comes (`connected`).
+    var offline: Bool?
   }
 
   private(set) var waiting = 0
   /// Recipients (user id, or name before the first Yo) with something that did not go at its last try.
   private(set) var unsentTo: Set<String> = []
+  /// The core has this one for `to`, on its way or waiting: a later Yo than what nobody got.
+  @ObservationIgnored var passedOn: (@MainActor (String) -> Void)?
   /// A photo or video that did not go at first went now (`to`, its kind): its bar tells it.
   @ObservationIgnored var wentLater: (@MainActor (String, MediaFile.Kind) -> Void)?
+  /// A photo or video nobody waits for here (shared, or kept over a restart) waits: its bar says for what, once.
+  @ObservationIgnored var waits: (@MainActor (String, String) -> Void)?
+  /// Those in line that wait for the person to do something, told already, and for what (`ProductWait`).
+  @ObservationIgnored private var waitsFor: [UUID: String] = [:]
+  /// Those a start found waiting after a failed try: told when they went, though this run told nothing of them yet.
+  @ObservationIgnored private var delayed: Set<UUID> = []
+  /// Counts the networks that came (`connected`): a try begun before one and failed after it says nothing of it.
+  @ObservationIgnored private var networks = 0
+  /// A photo or video was dropped, its group (`to`) has nobody else in it.
+  @ObservationIgnored var groupEmpty: (@MainActor (String) -> Void)?
   /// Events the core returned while sending go to the inbox; awaited before the next core call.
   @ObservationIgnored var received: (@MainActor ([YoEvent], [YoContact], YoClient) async -> Void)?
   /// Counts sign-outs.
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var items: [Item] = []
   @ObservationIgnored private var running = false
-  @ObservationIgnored private var oneShot: [UUID: CheckedContinuation<Bool, Never>] = [:]
+  @ObservationIgnored private var oneShot: [UUID: CheckedContinuation<SendEnd, Never>] = [:]
   @ObservationIgnored private var wake: Task<Void, Never>?
   @ObservationIgnored private weak var accounts: AccountStore?
   /// Being sealed and written: a second send of the same id meanwhile adds nothing (one blob per id) and is not taken.
@@ -256,13 +289,25 @@ final class MediaOutbox {
         guard MediaStorage.quarantine(Self.index) else { return false }
       }
     }
-    items = read.filter { $0.held != true }
+    items = read.filter { $0.held != true }.map(Self.again)
+    for at in items.indices where items[at].offline == true { items[at].next = .distantPast }
+    delayed = Set(items.filter { $0.tries > 0 }.map(\.id))
     for gone in read where gone.held == true { try? FileManager.default.removeItem(at: Self.blob(gone.id)) }
     if named { Self.sweep(keeping: Set(items.map(\.id)).union(adding)) }
     loaded = true
     note()
     if legacy { save() }
     return true
+  }
+
+  /// Builds before this one said "Not Sent" for want of a network, and after their last try waited for a tap: it waits as
+  /// any other now.
+  private static func again(_ item: Item) -> Item {
+    guard item.missed == true, item.failed != true || item.tries >= Backoff.uploadTries else { return item }
+    var item = item
+    (item.missed, item.failed, item.offline) = (nil, nil, true)
+    item.tries = 1  // tried before: told when it went (`delayed`)
+    return item
   }
 
   /// False when it did not write: it stays in memory, written with the next change.
@@ -283,10 +328,11 @@ final class MediaOutbox {
   }
 
   /// Blobs no item names: left by a crash after the queue was written without them, before they were deleted. One
-  /// written after the queue was read belongs to a send under way and stays.
+  /// written since the queue was read belongs to a send under way and stays, as does any of the minute before: a file's
+  /// time may be a little early (Linux). The next start takes those.
   private static func sweep(keeping: Set<UUID>) {
     let dir = directory
-    let read = Date.now
+    let old = Date.now.addingTimeInterval(-60)
     Task.detached(priority: .utility) {
       let files = FileManager.default
       guard let names = try? files.contentsOfDirectory(atPath: dir.path) else { return }
@@ -294,7 +340,7 @@ final class MediaOutbox {
         guard let id = UUID(uuidString: String(name.dropLast(5))), !keeping.contains(id) else { continue }
         let blob = dir.appending(path: name)
         guard let written = (try? files.attributesOfItem(atPath: blob.path))?[.modificationDate] as? Date,
-          written < read
+          written < old
         else { continue }
         try? files.removeItem(at: blob)
       }
@@ -314,6 +360,8 @@ final class MediaOutbox {
     _ file: MediaFile, to friend: String, from client: YoClient?, accounts: AccountStore, id: UUID = UUID(),
     at: Date = .now
   ) async -> Bool {
+    // Signed in just now, the main thread does not have the key yet: read first, or the first photo was "Not Sent".
+    _ = try? await Hub.run { try ManifestSeal.key() }
     guard let client, client === accounts.client, load() else { return false }
     guard !items.contains(where: { $0.id == id }) else { return true }
     guard !adding.contains(id) else { return false }
@@ -350,18 +398,18 @@ final class MediaOutbox {
     return true
   }
 
-  /// Camera stacks enter only after undo ends. True once it went; false when its first try did not (it stays in line
-  /// and goes later, or at a tap: never dropped).
+  /// Camera stacks enter only after undo ends. How its first try ended: one that did not go stays in line and goes
+  /// later, or at a tap, never dropped.
   func sendOnce(
     _ file: MediaFile, to friend: String, from client: YoClient, accounts: AccountStore, at: Date
-  ) async -> Bool {
-    guard !HubTransport.unsupported else { return false }
+  ) async -> SendEnd {
+    guard !HubTransport.unsupported else { return .not }
     let id = UUID()
     return await withCheckedContinuation { continuation in
       oneShot[id] = continuation
       Task {
         if !(await send(file, to: friend, from: client, accounts: accounts, id: id, at: at)) {
-          oneShot.removeValue(forKey: id)?.resume(returning: false)
+          oneShot.removeValue(forKey: id)?.resume(returning: .not)
         }
       }
     }
@@ -374,12 +422,29 @@ final class MediaOutbox {
     generation += 1
     let pending = oneShot.values
     oneShot = [:]
-    for continuation in pending { continuation.resume(returning: false) }
+    for continuation in pending { continuation.resume(returning: .not) }
     items = []
+    waitsFor = [:]
+    delayed = []
     loaded = wiping
     waiting = 0
     unsentTo = []
     wake?.cancel()
+  }
+
+  /// What waits for these recipients goes: groups this account is out of.
+  func drop(to gone: Set<String>) {
+    guard load() else { return }
+    let over = items.filter { gone.contains($0.to) }.map(\.id)
+    guard !over.isEmpty else { return }
+    items.removeAll { over.contains($0.id) }
+    unlinked.formUnion(over)
+    delayed.subtract(over)
+    for id in over {
+      waitsFor[id] = nil
+      oneShot.removeValue(forKey: id)?.resume(returning: .not)
+    }
+    save()
   }
 
   /// Up to `together` uploads side by side, then the Yos each friend's queue lets go (`releasable`). "Not now" waits
@@ -393,8 +458,11 @@ final class MediaOutbox {
       defer {
         running = false
         // A stopped flush leaves no caller waiting: what it did not send stays in line.
-        for id in Array(oneShot.keys) where items.contains(where: { $0.id == id }) {
-          oneShot.removeValue(forKey: id)?.resume(returning: false)
+        for item in items where oneShot[item.id] != nil {
+          // Behind one that waits for their key: it waits with it.
+          let words = items.first { $0.to == item.to && waitsFor[$0.id] != nil }.flatMap { waitsFor[$0.id] }
+          waitsFor[item.id] = words
+          oneShot.removeValue(forKey: item.id)?.resume(returning: words.map(SendEnd.says) ?? .not)
         }
         // Signed out and in meanwhile: the new account's queue goes now.
         if generation != self.generation && !items.isEmpty { flush(accounts: accounts) }
@@ -402,20 +470,29 @@ final class MediaOutbox {
       while let client = accounts.client, !HubTransport.unsupported {
         let uploads = Array(items.filter { $0.uploaded != true && $0.failed != true && $0.next <= .now }.prefix(Self.together))
         guard !uploads.isEmpty || !releasable().isEmpty else { break }
+        let network = networks
         let tasks = uploads.map { item in Task { await self.upload(item, client: client, generation: generation) } }
         for (item, task) in zip(uploads, tasks) {
           let outcome = await task.value
-          guard generation == self.generation, settle(item, outcome, client: client, accounts: accounts) else {
+          guard generation == self.generation,
+            settle(item, outcome, network: network, client: client, accounts: accounts)
+          else {
             return
           }
         }
         var held: Set<String> = []  // a friend whose Yo did not go: their next ones wait behind it
         for item in releasable() where !held.contains(item.to) {
+          let network = networks
           let outcome = await send(item, client: client, generation: generation)
-          guard generation == self.generation, settle(item, outcome, client: client, accounts: accounts) else {
+          guard generation == self.generation,
+            settle(item, outcome, network: network, client: client, accounts: accounts)
+          else {
             return
           }
-          if outcome != .sent && outcome != .dropped { held.insert(item.to) }
+          switch outcome {
+          case .sent, .outbox, .dropped: break
+          default: held.insert(item.to)
+          }
         }
       }
       scheduleWake()
@@ -438,25 +515,57 @@ final class MediaOutbox {
     }
   }
 
-  /// False: stop (this phone was replaced, or this build is too old).
-  private func settle(_ item: Item, _ outcome: Outcome, client: YoClient, accounts: AccountStore) -> Bool {
+  /// False: stop (this phone was replaced, or this build is too old). `network`: `networks` as the try began.
+  private func settle(
+    _ item: Item, _ outcome: Outcome, network: Int, client: YoClient, accounts: AccountStore
+  ) -> Bool {
     guard let at = items.firstIndex(where: { $0.id == item.id }) else { return true }
+    // Its connection was of the network before: it is still due, and goes again at once on the new one.
+    if case .later(.noConnection, _) = outcome, network != networks { return true }
+    let told = waitsFor[item.id]
+    var outcome = outcome
+    if case .later(let problem, _) = outcome {
+      // No connection and the hub's limit say nothing against it: tried for as long as it takes.
+      items[at].offline = problem == .noConnection
+      items[at].busy = problem == .noConnection || problem == .tooManyTries ? nil : (items[at].busy ?? 0) + 1
+      if Backoff.upload(tries: items[at].busy ?? 0) == nil { outcome = .refused(problem) }
+    }
+    // What it waits for is what this try said, nothing older; one uploaded only is told by its Yo.
+    if outcome != .uploaded {
+      waitsFor[item.id] = switch outcome {
+      case .held(let words): words
+      case .later(_, let words): words
+      default: nil
+      }
+    }
+    let end: SendEnd = switch outcome {
+    case .sent: .sent
+    case .outbox(let words), .held(let words?), .later(_, let words): .says(words)
+    default: .not
+    }
     // The camera's caller hears of the first try that ends: sent, or not (then it stays in line all the same).
-    if outcome != .uploaded { oneShot.removeValue(forKey: item.id)?.resume(returning: outcome == .sent) }
+    if outcome != .uploaded, let caller = oneShot.removeValue(forKey: item.id) {
+      caller.resume(returning: end)
+    } else if case .says(let words) = end, told != words {
+      waits?(item.to, words)
+    }
     let retry: @MainActor () -> Void = { [weak self] in self?.retryNow() }
     switch outcome {
-    case .later(let problem):
-      Problems.shared.report(problem, retry: retry)
+    case .later(let problem, _):
+      // Without a network the banner says what the bar does, as for a Yo.
+      Problems.shared.report(problem == .noConnection ? .waiting : problem, retry: retry)
     case .refused(let problem):
       Problems.shared.report(problem == .failed ? .notSent : problem, retry: retry)
     case .sent:
-      if items[at].missed == true { wentLater?(item.to, item.kind) }
+      if items[at].missed == true || told != nil || delayed.contains(item.id) { wentLater?(item.to, item.kind) }
     default:
       break
     }
     switch outcome {
-    case .sent, .dropped:
+    case .sent, .outbox, .dropped:
+      if outcome != .dropped { passedOn?(item.to) }
       items.remove(at: at)
+      delayed.remove(item.id)
       unlinked.insert(item.id)  // its blob goes once the queue without it is written (`save`)
     case .refused:
       // Never dropped: kept until a tap on its bar (or the banner) tries it again.
@@ -465,18 +574,16 @@ final class MediaOutbox {
     case .uploaded:
       items[at].uploaded = true
       items[at].tries = 0
+      (items[at].busy, items[at].offline) = (nil, nil)
       items[at].next = .distantPast
-    case .later:
-      items[at].missed = true
-      items[at].tries += 1
-      // Tried again with a growing wait (`Backoff`); after its last try it waits for a tap, as one refused.
-      if let wait = Backoff.upload(tries: items[at].tries) {
-        items[at].next = .now + wait
-      } else {
-        items[at].failed = true
-      }
     case .held:
       items[at].next = .now + Self.heldSeconds
+    case .later:
+      // It waits longer each time and goes by itself, never "Not Sent" nor for a tap.
+      items[at].missed = nil
+      items[at].tries = Backoff.limitedTries(items[at].tries)
+      items[at].next = .now + (items[at].offline == true
+        ? Backoff.offline(tries: items[at].tries) : Backoff.upload(tries: items[at].tries) ?? 1800)
     case .replaced:
       accounts.replaced(client)  // clears this outbox too
       return false
@@ -484,6 +591,7 @@ final class MediaOutbox {
       return false
     }
     save()
+    if outcome == .sent, !items.contains(where: { $0.offline == true }) { Problems.shared.resolve(.waiting) }
     return true
   }
 
@@ -497,16 +605,36 @@ final class MediaOutbox {
     }
   }
 
-  /// `held`: friend blocked or new key unconfirmed (spec 3.3, 2.3); goes after `retryNow`, as the core's outbox does.
-  /// `dropped`: not this account's any more (signed out, another account); `refused`: kept until a tap.
+  /// `held`: friend blocked, or it waits (`ProductWait`, its words) and the core did not queue it; goes after
+  /// `retryNow`, as the core's outbox does. `outbox`: it waits in there, never sent from here again.
+  /// `later`: it failed only for now (its words) and goes by itself.
+  /// `dropped`: not this account's any more (signed out, another account), or its group is over; `refused`: kept until a tap.
   private enum Outcome: Equatable {
-    case uploaded, sent, held, dropped, replaced, stopped
-    case later(ProductProblem)
+    case uploaded, sent, dropped, replaced, stopped
+    case held(String?)
+    case outbox(String)
+    case later(ProductProblem, String)
     case refused(ProductProblem)
   }
 
   /// A local re-check only; nothing goes to the hub.
   private static let heldSeconds: TimeInterval = 60
+
+  /// A network came, or Yo is back in front: what met no connection goes now, not after its wait. `sure`: false when only
+  /// the hub answered something again; then its waits go on growing, so one that never gets through is not sent over and
+  /// over.
+  func connected(sure: Bool = true) {
+    if sure { networks += 1 }
+    let offline = items.indices.filter {
+      items[$0].offline == true && items[$0].failed != true && (sure || items[$0].tries < Backoff.uploadTries - 1)
+    }
+    guard !offline.isEmpty else { return }
+    for at in offline {
+      items[at].next = .distantPast
+      if sure { items[at].tries = 0 }
+    }
+    if let accounts { flush(accounts: accounts) }
+  }
 
   /// A friend unblocked or their new key confirmed, or a tap on a bar that says "Not Sent · Tap to Retry" (`to`: only
   /// that recipient's).
@@ -514,6 +642,7 @@ final class MediaOutbox {
     for at in items.indices where to == nil || items[at].to == to {
       items[at].next = .distantPast
       items[at].failed = nil
+      items[at].busy = nil
       items[at].tries = 0
     }
     save()
@@ -551,7 +680,7 @@ final class MediaOutbox {
   private func upload(_ item: Item, client: YoClient, generation: Int) async -> Outcome {
     let media = item.media.media
     let blob = Self.blob(item.id)
-    return await outcome {
+    return await outcome(to: item.to, client: client) {
       guard try await Hub.run({ client.userId() }) == item.owner else { return .dropped }
       guard let ciphertext = try await Self.ciphertext(blob) else { return .dropped }
       let (events, contacts) = try await Hub.run {
@@ -581,7 +710,7 @@ final class MediaOutbox {
   private func send(_ item: Item, client: YoClient, generation: Int) async -> Outcome {
     guard generation == self.generation else { return .dropped }
     let media = item.media.media
-    return await outcome {
+    return await outcome(to: item.to, client: client, queues: true) {
       guard try await Hub.run({ client.userId() }) == item.owner else { return .dropped }
       let (events, after) = try await Hub.run {
         let events: [YoEvent] = switch item.kind {
@@ -595,19 +724,33 @@ final class MediaOutbox {
     }
   }
 
-  private func outcome(_ work: () async throws -> Outcome) async -> Outcome {
+  /// `queues`: `work` is the Yo's own send, whose core may have it in its outbox; an upload's never has.
+  private func outcome(
+    to: String, client: YoClient, queues: Bool = false, _ work: () async throws -> Outcome
+  ) async -> Outcome {
     do {
       return try await work()
     } catch YoError.Replaced {
       return .replaced
-    } catch YoError.Outdated {
-      return .sent  // the friend's app too old: the Yo waits in the core's outbox until they update
+    } catch where ProductWait.of(error) != nil {
+      let wait = ProductWait.of(error)
+      return queues && wait?.queued == true ? .outbox(wait?.words ?? "") : .held(wait?.words)
     } catch YoError.Refused(let status) where status == 426 {
       return .stopped  // this build too old: kept, for the build after it
-    } catch YoError.Blocked, YoError.Unconfirmed {
-      return .held  // kept until they are unblocked or their key confirmed, never dropped
-    } catch let error as YoError where retryLater(error: error) {
-      return .later(Problems.problem(of: error))
+    } catch YoError.Blocked {
+      return .held(nil)  // kept until they are unblocked, never dropped
+    } catch where ProductWait.media(error) != nil {
+      return .later(Problems.problem(of: error), ProductWait.media(error)?.words ?? "")
+    } catch let error as YoError {
+      let left = {
+        let groups = try? await Hub.run { try client.groups() }
+        return groups?.first { "group:" + $0.id == to }?.left ?? false
+      }
+      if await LeaveGroup.mediaOver(error, to: to, left: left) {
+        if case .GroupEmpty = error { groupEmpty?(to) }
+        return .dropped
+      }
+      return .refused(Problems.problem(of: error))  // not on Yo, or refused for good: kept for a tap
     } catch {
       return .refused(Problems.problem(of: error))  // not on Yo, or refused for good: kept for a tap
     }

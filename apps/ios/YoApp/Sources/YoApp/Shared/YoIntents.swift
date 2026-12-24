@@ -94,10 +94,16 @@ struct FriendQuery: EntityStringQuery {
   func suggestedEntities() async throws -> [FriendEntity] { all }
 }
 
-enum YoIntentError: Error, CustomLocalizedStringResourceConvertible {
+enum YoIntentError: Error, Equatable, CustomLocalizedStringResourceConvertible {
   case signedOut
   case noYoYet
   case notNow
+  /// iOS cut it off: Yo sends it as soon as it runs again, or says that it did not (LateYo).
+  case later
+  /// It failed where nobody knows whether the core's outbox has it (`LateYo.Step.going`).
+  case unsure
+  /// It did not fail: for their new key, or their update. `queued`: in the core's outbox; sent again, it would go twice.
+  case waits(ProductWait)
   case refused(String)
 
   var localizedStringResource: LocalizedStringResource {
@@ -105,9 +111,26 @@ enum YoIntentError: Error, CustomLocalizedStringResourceConvertible {
     case .signedOut: "Open Yo once to sign in."
     case .noYoYet: LocalizedStringResource(String.LocalizationValue(productText(text: .noAnswerYet, lang: .english)))
     case .notNow: "Not sent. Yo could not reach the internet."
+    case .later: "Not sent yet. Open Yo to send it."
+    case .unsure: "It may not have been sent."
+    case .waits(let wait): LocalizedStringResource(String.LocalizationValue(wait.sentence))
     case .refused(let why): "Not sent: \(why)."
     }
   }
+
+  /// It goes by itself, once what it waits for is done.
+  var queued: Bool { if case .waits(let wait) = self { wait.queued } else { false } }
+
+  /// It only waits its turn (no connection, a limit): said where the tap shows, never a notification.
+  var waitsToSend: Bool { if case .waits(let wait) = self { wait.text == .waitingToSend } else { false } }
+
+  /// On a bar.
+  static func words(for error: Error) -> String {
+    if case .waits(let wait) = error as? YoIntentError { wait.words } else { productText(text: .notSent, lang: .english) }
+  }
+
+  /// Not over with this try: what became of it is told later (LateYo).
+  var open: Bool { self == .later || self == .unsure }
 
   /// After "No Yo to lina.".
   var why: String {
@@ -115,6 +138,9 @@ enum YoIntentError: Error, CustomLocalizedStringResourceConvertible {
     case .signedOut: "Open Yo once to sign in."
     case .noYoYet: "Nobody sent you a Yo yet."
     case .notNow: "Yo could not reach the internet."
+    case .later: "Open Yo to send it."
+    case .unsure: "It may not have been sent."
+    case .waits(let wait): wait.sentence
     case .refused(let why): why.prefix(1).uppercased() + why.dropFirst() + "."
     }
   }
@@ -144,6 +170,8 @@ enum IntentYo {
     let outcome = await YoSend.dispatch(
       to: friend.id, owner: list.owner, shown: (name: name, color: shown?.color, back: false), timing: timing,
       wait: wait)
+    if outcome == .later { return .result(dialog: "Yo to \(name) is not sent yet. Open Yo to send it.") }
+    if let outcome, outcome == .unsure || outcome.queued { return .result(dialog: "Yo to \(name)? \(outcome.why)") }
     if let outcome { return .result(dialog: "No Yo to \(name). \(outcome.why)") }
     return .result(dialog: "Yo to \(name)!")
   }
@@ -159,6 +187,8 @@ enum IntentYo {
     let name = bar?.title ?? last.name
     let outcome = await YoSend.dispatch(
       to: last.to, owner: last.owner, shown: (name: name, color: bar?.color, back: true), timing: timing, wait: wait)
+    if outcome == .later { return .result(dialog: "Yo back to \(name) is not sent yet. Open Yo to send it.") }
+    if let outcome, outcome == .unsure || outcome.queued { return .result(dialog: "Yo back to \(name)? \(outcome.why)") }
     if let outcome { return .result(dialog: "No Yo back to \(name). \(outcome.why)") }
     return .result(dialog: "Yo back to \(name)!")
   }
@@ -232,18 +262,21 @@ struct YoBackNowIntent: LiveActivityIntent {
   func perform() async throws -> some IntentResult & ProvidesDialog { try await IntentYo.back(wait: false) }
 }
 
-/// The widgets' "Sent Yo!" on a friend's bar for a moment (YoWidgets.swift).
+/// The widgets' "Sent Yo!" on a friend's bar for a moment (YoWidgets.swift); `waits`: "Waiting to Send" instead.
 struct WidgetSent: Codable, Sendable {
   let to: String
   var back = false
+  var waits: Bool?
   let until: Date
 
   static let shown: TimeInterval = Double(productDisplayTiming().widgetSentSecs)
 
   private static var file: URL? { ShareBridge.container?.appending(path: "widget-sent.json") }
 
-  static func note(to: String, back: Bool = false) {
-    guard let file, let data = try? JSONEncoder().encode(WidgetSent(to: to, back: back, until: .now + shown)) else { return }
+  static func note(to: String, back: Bool = false, waits: Bool = false) {
+    guard let file,
+      let data = try? JSONEncoder().encode(WidgetSent(to: to, back: back, waits: waits, until: .now + shown))
+    else { return }
     try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     WidgetCenter.shared.reloadAllTimelines()
   }
@@ -286,61 +319,147 @@ struct OpenYoIntent: AppIntent {
 
 /// A Yo from outside the app, sent as a guest; Yos that came meanwhile are notified as the service would.
 enum YoSend {
+  /// What became of a try.
+  private enum Sent {
+    /// It went. `cut`: the outbox has it, the time ended before the hub's answer could be noted; it waits for all
+    /// anyone knows.
+    case went(cut: Bool)
+    /// Another try of the same Yo has it.
+    case elsewhere
+    case not(YoIntentError)
+
+    var failed: YoIntentError? {
+      switch self {
+      case .not(let error): error
+      case .went(cut: true): .waits(productWaitToSend())
+      case .went(cut: false), .elsewhere: nil
+      }
+    }
+    var outcome: YoSentAttributes.ContentState.Outcome {
+      switch failed {
+      case nil: if case .elsewhere = self { .sending } else { .sent }
+      case .later, .unsure: .sending
+      case .some(let failed): failed.queued ? .sending : .failed
+      }
+    }
+  }
+
+  /// The Yos this process is sending now: `sendLate` leaves them alone.
+  private enum Trying {
+    private static let gate = NSLock()
+    nonisolated(unsafe) private static var ids: Set<String> = []
+
+    static func begin(_ late: LateYo?) -> Bool { late.map { late in gate.withLock { ids.insert(late.tap.id).inserted } } ?? true }
+    static func end(_ late: LateYo?) { if let late { _ = gate.withLock { ids.remove(late.tap.id) } } }
+  }
+
   static func send(to target: String, owner: String) async throws {
+    let began = Date.now
     let lifetime = SharedAccess.Lifetime()
-    let outcome = await CoreThreads.run { lifetime.run { sendNow(to: target, owner: owner) } }
+    let sent = await CoreThreads.run { lifetime.run { sendNow(to: target, owner: owner) } }
     lifetime.stop()
-    if outcome == nil { IntentSent.note(to: target, back: true) }
-    if let outcome { throw outcome }
+    if let failed = sent.failed {
+      if failed.waitsToSend { IntentSent.note(to: target, back: true, began: began, waits: true) }
+      throw failed
+    }
+    IntentSent.note(to: target, back: true, began: began)
   }
 
   /// The island first ("sending", as early as iOS lets it), then the Yo. Without `wait` it returns once the island
   /// stands, so iOS's running mark does not stay for the network's time; performExpiringActivity keeps the process up
-  /// for the send, and if that time ends first the turn is revoked (no lock held into a suspension) and the island
-  /// says "No Yo". With `wait`: nil when it went.
+  /// for the send, and if that time ends first the turn is revoked (no lock held into a suspension) and the Yo goes
+  /// later, or its sender is told (LateYo). With `wait`: nil when it went.
   @discardableResult
   static func dispatch(
     to target: String, owner: String, shown: (name: String, color: Int?, back: Bool), timing: YoSentActivity.Timing,
     wait: Bool = false
   ) async -> YoIntentError? {
+    let began = Date.now
     let name = ShareBridge.Friend.title(shown.name, to: target)
+    let late = LateYo.shared.flatMap {
+      LateYo.keep(.init(to: target, owner: owner, name: shown.name, back: shown.back, at: .now), in: $0)
+    }
+    _ = Trying.begin(late)
     let activity = await YoSentActivity.start(name: name, color: shown.color, back: shown.back)
     timing.mark(activity == nil ? "activity none" : "activity requested")
     let lifetime = SharedAccess.Lifetime()
     let box = YoSentActivity.Box(activity)
-    @Sendable func went(_ outcome: YoIntentError?) {
-      timing.mark(outcome == nil ? "sent" : "not sent")
-      if outcome == nil {
-        IntentSent.note(to: target, back: shown.back)
+    /// Whether it is still to be told: a notification for what nobody sees otherwise.
+    @Sendable func ended(_ sent: Sent) -> Bool {
+      timing.mark(sent.failed == nil ? "sent" : "not sent")
+      switch sent {
+      case .went(cut: false):
         WidgetSent.note(to: target, back: shown.back)
-        sent?()
+        self.sent?()
+        IntentSent.note(to: target, back: shown.back, began: began)
+        late?.settle()
+        return false
+      // The app notes it as it opens (`sendLate`).
+      case .went(cut: true):
+        WidgetSent.note(to: target, back: shown.back, waits: true)
+        return true
+      case .elsewhere: return false
+      case .not(let failed) where failed.open: return true
+      case .not(let failed):
+        if failed.waitsToSend {
+          WidgetSent.note(to: target, back: shown.back, waits: true)
+          IntentSent.note(to: target, back: shown.back, began: began, waits: true)
+        }
+        late?.settle()
+        return false
       }
+    }
+    /// Whether a notification is to say it: no island, or one that has no room for what to do.
+    @Sendable func unseen(_ failed: YoIntentError) -> Bool {
+      !failed.open && !failed.waitsToSend && (box.activity == nil || failed.queued)
     }
     // The intent's own request keeps the process up while it runs; its end (or ours) revokes the turn.
     @Sendable func sendHere() async -> YoIntentError? {
-      let lifetime = SharedAccess.Lifetime()
-      let outcome = await CoreThreads.run { lifetime.run { sendNow(to: target, owner: owner) } }
-      lifetime.stop()
-      went(outcome)
-      await YoSentActivity.finish(box.activity, failed: outcome != nil)
-      return outcome
+      var sent = Sent.not(.later)
+      // Cut off while the intent still runs (iOS took back the turn, not the request): once more in its own time.
+      for _ in 0..<2 where sent.failed == .later {
+        let lifetime = SharedAccess.Lifetime()
+        sent = await CoreThreads.run { lifetime.run { sendNow(to: target, owner: owner, late: late) } }
+        lifetime.stop()
+      }
+      if ended(sent) { await late?.tell() }
+      if !wait, let failed = sent.failed, unseen(failed) { await late?.tell(failed) }
+      await YoSentActivity.finish(box.activity, as: sent.outcome)
+      Trying.end(late)
+      return sent.failed
     }
     if wait { return await sendHere() }
     // Called expired before it ran (the app's background time is spent): the intent's own time sends it. Ended
-    // mid-send: the island is settled before the expiry block returns, as iOS suspends right after.
+    // mid-send: the notification is planned and the island settled before the expiry block returns, as iOS suspends
+    // right after.
     let ran = await withCheckedContinuation { (resume: CheckedContinuation<Bool, Never>) in
       let begun = Begun(resume)
       ProcessInfo.processInfo.performExpiringActivity(withReason: "Yo") { expired in
         guard !expired else {
           lifetime.stop()
           if begun.first(false) { return }
-          return YoSentActivity.finishWaiting(box.activity, failed: true)
+          late?.tellWaiting()
+          Trying.end(late)
+          // The step first: what became of it is noted before its file goes.
+          let step = late?.step
+          let outcome: YoSentAttributes.ContentState.Outcome =
+            if let real = begun.outcome { real } else {
+              switch step {
+              case .due, .going, .queued: .sending
+              // Could not be kept; or another process is done with it, and tells it if it did not go.
+              case nil: late == nil ? .failed : .sending
+              }
+            }
+          return YoSentActivity.finishWaiting(box.activity, as: outcome)
         }
         guard begun.first(true) else { return }
-        let outcome = CoreThreads.wait { lifetime.run { sendNow(to: target, owner: owner) } }
+        let sent = CoreThreads.wait { lifetime.run { sendNow(to: target, owner: owner, late: late) } }
         lifetime.stop()
-        went(outcome)
-        YoSentActivity.finishWaiting(box.activity, failed: outcome != nil)
+        begun.outcome = sent.outcome
+        if ended(sent) { late?.tellWaiting() }
+        if let failed = sent.failed, unseen(failed) { late?.tellWaiting(failed) }
+        Trying.end(late)
+        YoSentActivity.finishWaiting(box.activity, as: sent.outcome)
       }
     }
     if !ran {
@@ -350,9 +469,59 @@ enum YoSend {
     return nil
   }
 
+  /// The Yos iOS cut off, now that the app runs: those still young enough go, the others are told. `settled`: what
+  /// the core's outbox had is sent (`gone`), or the app shows it waiting.
+  static func sendLate(settled: Bool, gone: Bool = false) async {
+    guard let folder = LateYo.shared else { return }
+    for late in LateYo.all(in: folder) where Trying.begin(late) {
+      defer { Trying.end(late) }
+      let tap = late.tap
+      switch late.step {
+      case nil: break
+      case .queued:
+        guard settled else { break }
+        IntentSent.note(to: tap.to, back: tap.back, began: tap.at, at: tap.at, waits: !gone)
+        late.settle()
+      case .due where !late.over:
+        let lifetime = SharedAccess.Lifetime()
+        let began = Date.now
+        let sent = await CoreThreads.run { lifetime.run { sendNow(to: tap.to, owner: tap.owner, late: late) } }
+        lifetime.stop()
+        switch sent {
+        case .went(cut: false):
+          count("sent later", expected: true)
+          IntentSent.note(to: tap.to, back: tap.back, began: began)
+          late.settle()
+        case .elsewhere: break
+        case .went(cut: true), .not(.later), .not(.unsure), .not(.notNow): await late.tell()
+        case .not(let failed) where failed.waitsToSend:
+          IntentSent.note(to: tap.to, back: tap.back, began: began, waits: true)
+          late.settle()
+        // Another account now: nobody here waits for it.
+        case .not(.signedOut): late.settle()
+        case .not(let failed):
+          late.untell()
+          await late.tell(failed)
+          late.done()
+        }
+      // Its process ended in it: told in time, over what was planned while it was still to go.
+      case .going where !late.over: await late.tell()
+      case .due, .going:
+        count("too late", expected: true)
+        if !late.told { await late.tell() }
+        late.done()
+      }
+    }
+  }
   /// Resumes the intent once, from whichever call of the expiring activity's block came first.
   private final class Begun: @unchecked Sendable {
     private let lock = NSLock()
+    private var ended: YoSentAttributes.ContentState.Outcome?
+    /// What became of the Yo, for the expired call that comes while the first one is still telling it.
+    var outcome: YoSentAttributes.ContentState.Outcome? {
+      get { lock.withLock { ended } }
+      set { lock.withLock { ended = newValue } }
+    }
     private var resume: CheckedContinuation<Bool, Never>?
     init(_ resume: CheckedContinuation<Bool, Never>) { self.resume = resume }
 
@@ -369,42 +538,87 @@ enum YoSend {
   /// Set by the app: a success haptic (plays only in front).
   nonisolated(unsafe) static var sent: (@Sendable () -> Void)?
 
-  /// Nil when it went (or waits in the core's outbox). Every failure is counted for the admin page.
-  private static func sendNow(to target: String, owner: String) -> YoIntentError? {
+  /// Every failure is counted for the admin page. `late`: the Yo as kept for a later try.
+  private static func sendNow(to target: String, owner: String, late: LateYo? = nil) -> Sent {
     let client: YoClient
     // Under the notification service's lock wait (NotificationService.lockWait, 10 s), so a push meanwhile is read.
     switch Guest.opened(within: 8, timeout: 8) {
     case .success(let opened): client = opened
     case .failure(let failure):
+      if late != nil, SharedAccess.requestEnded {
+        count("cut off opening", expected: true)
+        return .not(.later)
+      }
       // Before the first unlock since a restart: expected.
       let locked: Bool = if case .keychain(let status) = failure { status == errSecInteractionNotAllowed } else { false }
       count("open " + reason(failure), expected: locked)
-      return .notNow
+      return .not(.notNow)
     }
     guard Hub.bytes(client.userId())?.base64EncodedString() == owner else {
       count("otherAccount")
-      return .signedOut
+      return .not(.signedOut)
     }
     do {
-      let events = try client.send(target: sendTarget(to: target), kind: .yo)
+      let events: [YoEvent]
+      if let late {
+        guard let sent = try client.sendOnce(target: sendTarget(to: target), kind: .yo, once: late) else {
+          return late.step == .due ? .not(.later) : .elsewhere
+        }
+        events = sent
+      } else {
+        events = try client.send(target: sendTarget(to: target), kind: .yo)
+      }
       notify(events, client: client)
-      return nil
+      if SharedAccess.requestEnded { return .went(cut: true) }
+      if let wait = client.sendWaits(target: sendTarget(to: target)) { return .not(.waits(wait)) }
+      return .went(cut: false)
+    } catch let error as YoError where ProductWait.of(error) != nil {
+      let reason = switch error {
+      case .Outdated: "outdated"
+      case .Held: "held"
+      default: "unconfirmed"
+      }
+      count(reason, expected: true)
+      return .not(ProductWait.of(error).map { .waits($0) } ?? .notNow)
     } catch YoError.NotOnYo {
       count("notOnYo", expected: true)
-      return .refused("not on Yo")
+      return .not(.refused("not on Yo"))
     } catch YoError.Blocked {
       count("blocked", expected: true)
-      return .refused("blocked")
+      return .not(.refused("blocked"))
     } catch YoError.GroupEmpty {
       count("groupEmpty", expected: true)
-      return .refused("the group is empty")
+      return .not(.refused("the group is empty"))
+    } catch YoError.Refused(429) {
+      // The hub's limit, and only a name to send to (a user's or a group's Yo the core keeps and sends).
+      count("limited", expected: true)
+      return .not(late?.step == .due ? .later : .refused("too many Yos at once, try again in a minute"))
     } catch let error as YoError where retryLater(error: error) {
+      // iOS took the turn back before the Yo was queued: no failure, it goes later.
+      if late?.step == .due, SharedAccess.requestEnded || SharedAccess.isUnavailable(error) {
+        count("cut off", expected: true)
+        return .not(.later)
+      }
       count("later " + described(error))
-      return .notNow
+      return late?.step == .queued ? .went(cut: true) : .not(.notNow)
     } catch {
       count("error " + described(error))
       Diagnostics.record(error)
-      return .refused("try again in Yo")
+      if refusedForGood(error) { return .not(.refused("try again in Yo")) }
+      return switch late?.step {
+      case .going: .not(.unsure)
+      // The error is about something after it (LateYo's table).
+      case .queued: .went(cut: true)
+      case .due, nil: .not(.refused("try again in Yo"))
+      }
+    }
+  }
+
+  /// It did not go and never will, queued before or not: the hub took it for no delivery, or this phone is out.
+  private static func refusedForGood(_ error: Error) -> Bool {
+    switch error as? YoError {
+    case .Refused, .Replaced: true
+    default: false
     }
   }
 

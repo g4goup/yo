@@ -35,6 +35,10 @@ struct StatusPage: View {
   @AppStorage("stats.received") private var received = 0
   @State private var crashesOn = CrashReports.on
   @State private var renewFailed: String?
+  /// When the push registration was last renewed: "Done" on its button for a moment.
+  @State private var renewed: Date?
+  /// The node requests go to now; nil: the hub's shared host.
+  @State private var node = connectedNode()
 
   /// The last answers shown at once (no "Checking" while one is known); the checks refresh them quietly.
   init(summaryOnly: Bool = false, wordOnly: Bool = false) {
@@ -109,6 +113,35 @@ struct StatusPage: View {
     }
   }
 
+  private var serverName: String {
+    switch node {
+    case .frankfurt: tr("Frankfurt")
+    case .tokyo: tr("Tokyo")
+    case .chicago: tr("Chicago")
+    case .named(let name): name
+    case nil: tr("Shared Server")
+    }
+  }
+
+  private func renewPush() async {
+    guard !Push.shared.renewing else { return }  // a second tap: the first one says what came of it
+    renewFailed = nil
+    renewed = nil
+    do {
+      guard try await Push.shared.renew(accounts) else { return }
+      let settings = await UNUserNotificationCenter.current().notificationSettings()
+      allowed = [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus)
+      withAnimation(.smooth) { renewed = .now }
+      UINotificationFeedbackGenerator().notificationOccurred(.success)
+      AccessibilityNotification.Announcement(tr("Done")).post()
+    } catch {
+      let text = productProblemText(problem: Problems.problem(of: error), lang: .english)
+      renewFailed = text
+      AccessibilityNotification.Announcement(text).post()
+      Problems.shared.report(error) { Task { await renewPush() } }
+    }
+  }
+
   private var diagnostics: some View {
     Form {
       Section {
@@ -151,36 +184,46 @@ struct StatusPage: View {
         LabeledContent(tr("Data Usage"), value: tr("%@ this month", tr(usage)))
         LabeledContent(tr("Storage"), value: tr(storageTotal))
       }
-      Section(tr("Server")) {
+      Section(tr("Notifications")) {
         let token = Push.shared.registered(for: accounts.account?.userID)
         StatusRow(
-          title: tr("Notifications"),
+          title: tr("Push Notifications"),
           value: allowed.map { $0 && token ? tr("Ready") : $0 ? tr("No Token") : tr("Not Allowed") } ?? tr("Checking…"),
           check: allowed.map { $0 && token ? .ok : .waiting } ?? .open)
-        // As Signal's: a fresh token from APNs to the hub; the row above turns Ready, or the red banner says why not.
+        // As Signal's: a fresh token from APNs to the hub. In the tint, as iOS's own buttons in a list (a labelled row
+        // does not take it by itself); what came of it on the row: the red banner is under this sheet.
+        let canRenew = !Push.shared.renewing && accounts.client != nil && accounts.account != nil
         Button {
-          Task {
-            do {
-              renewFailed = nil
-              try await Push.shared.renew(accounts)
-              let settings = await UNUserNotificationCenter.current().notificationSettings()
-              allowed = [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus)
-            } catch {
-              // Said on the row as well: the red banner is under this sheet.
-              renewFailed = productProblemText(problem: Problems.problem(of: error), lang: .english)
-              Problems.shared.report(error) { Task { try? await Push.shared.renew(accounts) } }
-            }
-          }
+          Task { await renewPush() }
         } label: {
           LabeledContent {
-            if Push.shared.renewing { ProgressView().controlSize(.small) }
-            else if let renewFailed { CheckValue(value: renewFailed, check: .waiting) }
+            if Push.shared.renewing {
+              ProgressView().controlSize(.small)
+            } else if let renewFailed {
+              CheckValue(value: renewFailed, check: .waiting)
+            } else if renewed != nil {
+              CheckValue(value: tr("Done"), check: .ok)
+            }
           } label: {
             Text(tr(ProductText.renewPush.english))
+              .foregroundStyle(canRenew ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
           }
         }
-        .tint(Color(.label))
-        .disabled(Push.shared.renewing || accounts.client == nil)
+        .disabled(!canRenew)
+        .accessibilityIdentifier("status.renewPush")
+        .task(id: renewed) {
+          guard renewed != nil, (try? await Task.sleep(for: .seconds(3))) != nil else { return }
+          withAnimation(.smooth) { renewed = nil }
+        }
+      }
+      Section(tr("Server")) {
+        // The node the requests go to now (#45), else the hub's shared host.
+        StatusRow(
+          title: tr("Connected To"),
+          value: reachable.map { $0 ? serverName : tr("Offline") } ?? tr("Checking…"),
+          check: reachable.map { $0 ? .ok : .waiting } ?? .open)
+          .contentTransition(.interpolate)
+          .accessibilityIdentifier("status.connectedTo")
         // A tap cycles Round Trip, Server Ping and Sync.
         Button {
           withAnimation(.smooth) { connectionView = (connectionView + 1) % 3 }
@@ -269,6 +312,14 @@ struct StatusPage: View {
               do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
           }
+          // The core moves to another node by itself: read again each second, nothing is sent.
+          .task {
+            while !Task.isCancelled {
+              let now = connectedNode()
+              if now != node { withAnimation(.smooth) { node = now } }
+              do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+          }
           .sheet(isPresented: $showingKeys) {
             if let status { IdentitySheet(status: status, tally: tally).systemAppearance().appObjects() }
           }
@@ -354,7 +405,7 @@ struct StatusPage: View {
         let code = try? await Hub.run {
           if let client { return try client.statusProbe() }
           return HubTransport(base: Hub.url, timeout: 10).request(
-            method: "GET", path: "/.well-known/yo-hub-key", headers: [], body: Data()
+            method: "GET", path: "/.well-known/yo-hub", headers: [], body: Data()
           ).status
         }
         guard !Task.isCancelled, client === accounts.client else { return }
@@ -433,12 +484,11 @@ private struct IdentitySheet: View {
     NavigationStack {
       Form {
         Section {
-          StatusRow(title: tr("Signed by Yo"), value: status.hubSigned ? "" : tr("No"), check: checks[0])
           StatusRow(
             title: tr("One-Time Keys"), value: "\(status.prekeysAtHub)" + (status.refillPending ? " · " + tr("Refilling") : ""),
-            check: checks[1])
-          StatusRow(title: tr("Signed Key"), value: tr("%lld days old", Int(status.signedPrekeyDays)), check: checks[2])
-          StatusRow(title: tr("Quantum-Safe Sessions"), value: tr("%lld of %lld", Int(status.pqSessions), Int(status.devices)), check: checks[3])
+            check: checks[0])
+          StatusRow(title: tr("Signed Key"), value: tr("%lld days old", Int(status.signedPrekeyDays)), check: checks[1])
+          StatusRow(title: tr("Quantum-Safe Sessions"), value: tr("%lld of %lld", Int(status.pqSessions), Int(status.devices)), check: checks[2])
           // A new friend waits for a session until the first Yo between you.
           let contacts = productContactsCheck(encrypted: tally.map { UInt32($0.encrypted) }, total: UInt32(tally?.total ?? 0))
           StatusRow(

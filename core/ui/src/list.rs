@@ -85,6 +85,12 @@ pub enum Input {
         id: String,
         on: bool,
     },
+    /// What was sent to it went nowhere: "Not Delivered" whenever it shows its title, until it is off. A tap asks what
+    /// to do and sends nothing by itself.
+    Undelivered {
+        id: String,
+        on: bool,
+    },
     /// Other short platform notices use the same core-owned text/count lifetime.
     Notice {
         id: String,
@@ -133,6 +139,8 @@ pub struct Row {
     pub sending: bool,
     /// Something to it did not go (`Input::Unsent`): a tap on the bar retries it.
     pub unsent: bool,
+    /// Something to it was never delivered (`Input::Undelivered`): a tap on the bar asks (`undelivered_question`).
+    pub undelivered: bool,
     pub undo_deadline: Option<u64>,
     pub notice_deadline: Option<u64>,
     pub senders: Vec<Sender>,
@@ -215,6 +223,7 @@ struct State {
     sent: Option<Sent>,
     outgoing: Option<(Kind, u32, u64)>,
     unsent: bool,
+    undelivered: bool,
     /// Photos and videos sent to it while the camera is open (`Kept`): the bar says "Sent Yo!" (counted, with the
     /// photo) until the camera closes, so nobody sends the same photo twice by mistake; then it rises as after a Yo.
     kept: Option<Kept>,
@@ -272,7 +281,18 @@ impl List {
         Self::default()
     }
     pub fn apply(&mut self, now: u64, input: Input) -> Snapshot {
+        self.apply_all(now, vec![input])
+    }
+    /// All of `inputs` in order, as `apply` one by one, with one snapshot after the last: a snapshot copies the whole
+    /// list, and hundreds of them kept an app from opening (#54).
+    pub fn apply_all(&mut self, now: u64, inputs: Vec<Input>) -> Snapshot {
         self.committed_deletes.clear();
+        for input in inputs {
+            self.take(now, input);
+        }
+        self.snapshot()
+    }
+    fn take(&mut self, now: u64, input: Input) {
         // Settle already-due moves before a new input can introduce a freeze.
         self.advance(now);
         let target = match &input {
@@ -292,7 +312,7 @@ impl List {
             _ => None,
         };
         if target.is_some_and(|id| !self.friends.contains_key(id)) {
-            return self.snapshot();
+            return;
         }
         match input {
             Input::Friends(friends) => {
@@ -417,6 +437,7 @@ impl List {
                     state.sent = None;
                 }
             }
+            Input::Undelivered { id, on } => self.states.entry(id).or_default().undelivered = on,
             Input::SendUndone(id) => {
                 self.states.entry(id.clone()).or_default().outgoing = None;
                 self.notice(id, Text::Canceled.get(Language::English).into(), false);
@@ -524,7 +545,6 @@ impl List {
             self.recording = None;
         }
         self.flush();
-        self.snapshot()
     }
     fn commit_delete(&mut self) {
         if let Some(deletion) = self.pending_delete.take() {
@@ -713,6 +733,10 @@ impl List {
                     title = Text::SentYo.get(Language::English).into();
                     count = n;
                 }
+                if s.undelivered && s.outgoing.is_none() && s.sent.is_none() {
+                    title = Text::NotDelivered.get(Language::English).into();
+                    count = 1;
+                }
                 if s.unsent && s.outgoing.is_none() && s.sent.is_none() {
                     title = Text::NotSentRetry.get(Language::English).into();
                     count = 1;
@@ -803,6 +827,7 @@ impl List {
                     request: f.request,
                     sending: s.outgoing.is_some(),
                     unsent: s.unsent && !f.request,
+                    undelivered: s.undelivered && !s.unsent && !f.request,
                     undo_deadline: s.outgoing.map(|(_, _, until)| until),
                     notice_deadline: s.sent.as_ref().map(|sent| sent.until),
                     senders: if f.request { Vec::new() } else { s.senders.clone() },
@@ -892,6 +917,48 @@ mod tests {
         assert_eq!(row(&l, "b").fade_elapsed, Some(0));
         l.apply(25_000, Input::Tick);
         assert_eq!(row(&l, "b").yo_count, 0);
+    }
+    /// Yos kept over a restart come back all at once: as one by one, with one snapshot for all.
+    #[test]
+    fn many_at_once_are_as_one_by_one() {
+        let yos = || {
+            (0..500).flat_map(|n: u32| {
+                let user = format!("u{}", n % 7);
+                let id = ["a", "b", "c", "gone"][n as usize % 4].to_string();
+                let kind = if n.is_multiple_of(50) { Kind::Photo } else { Kind::Yo };
+                [
+                    Input::SenderNamed { user: user.clone(), name: format!("NAME{}", n % 14) },
+                    Input::Received { id, kind, token: n.to_string(), sender: Some(user) },
+                ]
+            })
+        };
+        let list = || {
+            let mut l = List::new();
+            let mut rows = friends(&["a", "b", "c"]);
+            rows[1].group = true;
+            rows[2].request = true;
+            l.apply(0, Input::Friends(rows));
+            l.apply(0, Input::Unsent { id: "a".into(), on: true });
+            l
+        };
+        let (mut one, mut all) = (list(), list());
+        for input in yos() {
+            one.apply(10, input);
+        }
+        assert_eq!(all.apply_all(10, yos().collect()), one.snapshot());
+        assert_eq!(row(&all, "a").yo_total, 125);
+        for now in [310, 3_310, 60_000] {
+            let ids = || Input::RowsVisible(vec!["a".into(), "b".into()]);
+            assert_eq!(all.apply(now, ids()), one.apply(now, ids()));
+        }
+    }
+    #[test]
+    fn what_a_batch_deletes_is_told_once() {
+        let mut l = model();
+        l.apply(0, Input::Delete("b".into()));
+        let done = l.apply_all(1, vec![Input::Foreground(false), receive("a"), Input::Tick]);
+        assert_eq!(done.committed_deletes, ["b"]);
+        assert!(l.apply_all(2, Vec::new()).committed_deletes.is_empty());
     }
     #[test]
     fn deletion_has_priority_and_reveals_latest_connection_notice() {
@@ -1278,6 +1345,22 @@ mod tests {
         let r = row(&l, "c");
         assert_eq!(r.title, "C");
         assert!(!r.unsent);
+    }
+    #[test]
+    fn not_delivered_stays_and_a_tap_that_lands_on_it_is_known() {
+        let mut l = model();
+        l.apply(0, Input::SendFinished { id: "c".into(), kind: Kind::Yo });
+        l.apply(1, Input::Undelivered { id: "c".into(), on: true });
+        assert_eq!(row(&l, "c").title, "Sent Yo");
+        assert!(row(&l, "c").undelivered, "a second tap meanwhile asks too");
+        l.apply(600_000, Input::Tick);
+        assert_eq!(row(&l, "c").title, "Not Delivered");
+        // What failed here is told first: its tap sends it.
+        l.apply(600_001, Input::Unsent { id: "c".into(), on: true });
+        assert!(row(&l, "c").title.starts_with("Not Sent") && !row(&l, "c").undelivered);
+        l.apply(600_002, Input::Unsent { id: "c".into(), on: false });
+        l.apply(600_003, Input::Undelivered { id: "c".into(), on: false });
+        assert!(row(&l, "c").title == "C" && !row(&l, "c").undelivered);
     }
     #[test]
     fn request_rows_hide_media_and_counts_until_acceptance() {

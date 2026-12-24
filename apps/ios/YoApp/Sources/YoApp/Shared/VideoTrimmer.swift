@@ -10,11 +10,13 @@ final class VideoTrim: Identifiable {
     /// A new file in the temporary directory.
     case cut(URL)
     case cancelled
-    /// The trimmer could not open or save it.
-    case failed
+    /// The trimmer could not open it (`.unreadable`), or not save its cut (`.tooLong`).
+    case failed(VideoRefusal)
   }
 
   let video: URL
+  /// X was tapped, not the sheet or the host gone with the cut open.
+  private(set) var refused = false
   private var answer: ((Result) -> Void)?
 
   private init(video: URL, answer: @escaping (Result) -> Void) {
@@ -28,6 +30,11 @@ final class VideoTrim: Identifiable {
     }
     show(nil)
     return result
+  }
+
+  func refuse() {
+    refused = true
+    finish(.cancelled)
   }
 
   func finish(_ result: Result) {
@@ -115,7 +122,7 @@ struct VideoTrimmer: View {
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel", systemImage: "xmark") { trim.finish(.cancelled) }
+          Button("Cancel", systemImage: "xmark") { trim.refuse() }
             .labelStyle(.iconOnly)
         }
         ToolbarItem(placement: .confirmationAction) {
@@ -312,7 +319,7 @@ struct VideoTrimmer: View {
       let tracks = try await source.loadTracks(withMediaType: .video)
       try Task.checkCancellation()
       guard seconds.isFinite, seconds > 0, !tracks.isEmpty else {
-        trim.finish(.failed)
+        trim.finish(.failed(.unreadable))
         return
       }
 
@@ -325,7 +332,7 @@ struct VideoTrimmer: View {
     } catch {
       guard !Task.isCancelled else { return }
       Diagnostics.record(error)
-      trim.finish(.failed)
+      trim.finish(.failed(.unreadable))
     }
   }
 
@@ -375,7 +382,7 @@ struct VideoTrimmer: View {
         if !Task.isCancelled { Diagnostics.record(error) }
       }
     }
-    if !Task.isCancelled { trim.finish(.failed) }
+    if !Task.isCancelled { trim.finish(.failed(.tooLong)) }
   }
 }
 

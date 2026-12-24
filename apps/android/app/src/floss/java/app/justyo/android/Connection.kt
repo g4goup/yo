@@ -10,6 +10,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -20,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.unifiedpush.android.connector.FailedReason
@@ -31,14 +33,18 @@ import org.unifiedpush.android.connector.data.ResolvedDistributor
 
 /**
  * How the floss build (F-Droid, no Google) is woken: UnifiedPush when a distributor (ntfy, …) is installed, else the
- * kept connection (`YoConnectionService`). The connection runs until the hub took the current endpoint (`accepted`):
- * a hub without UnifiedPush refuses it, and the phone is never left with neither. Its steps take turns (one lock):
- * an endpoint arriving while another is accepted cannot have its connection stopped.
+ * kept connection (`YoConnectionService`). Which of them, `PushWays` decides; here is what it asks of Android.
  */
 internal object Push {
     val PLATFORM: UByte = 4u
     private const val ENDPOINT = "endpoint"
     private const val ACCEPTED = "accepted"
+    private const val PROVEN = "proven"
+    private const val WOKEN_AT = "wokenAt"
+    private const val OWED_AT = "owedAt"
+    private const val SEEN_AT = "seenAt"
+    private const val ON = "on"
+    private const val HINTED = "hinted"
 
     @Suppress("UNUSED_PARAMETER")
     fun init(app: Application) {}
@@ -48,32 +54,64 @@ internal object Push {
     @Suppress("UNUSED_PARAMETER")
     fun token(context: Context, renew: Boolean = false): String? = prefs(context).getString(ENDPOINT, null)
 
-    /** At sign-in and every foreground: (re)registers with the distributor, which answers in `YoUnifiedPushService`. */
-    @Synchronized fun register(context: Context) {
-        context.getSystemService(NotificationManager::class.java).cancel(HINT)
-        if (distributor(context) == null) {
-            if (forget(context)) YoWork.enqueue(context, "token")
-            startService(context)
-            return
-        }
-        UnifiedPush.register(context)
-        val endpoint = token(context)
-        if (endpoint != null && endpoint == prefs(context).getString(ACCEPTED, null)) stopService(context)
-        else startService(context)
-        if (endpoint != null) YoWork.enqueue(context, "token")
+    /** Yo is open (`Repository.active`): Android lets the connection start. */
+    @Volatile var opened = false
+
+    @Volatile private var ways: PushWays? = null
+    private fun ways(context: Context): PushWays = ways ?: synchronized(this) {
+        ways ?: PushWays(Phone(context.applicationContext)).also { ways = it }
     }
 
-    /** The hub took `token`: the connection is no longer needed for it. */
-    @Synchronized fun accepted(context: Context, token: String) {
-        prefs(context).edit { putString(ACCEPTED, token) }
-        if (token == token(context)) stopService(context)
+    /** What wakes Yo now, for Status. */
+    fun way(context: Context): StateFlow<Way> = ways(context).way
+
+    /** At sign-in, every foreground and every restart: (re)registers with the distributor, which answers in
+     *  `YoUnifiedPushService`. */
+    fun register(context: Context) {
+        val distributor = distributor(context)
+        if (distributor == null && token(context) != null) lost(context)
+        ways(context).begin()
+        if (distributor == null) return
+        UnifiedPush.register(context)
+        if (token(context) != null) {
+            YoWork.enqueue(context, "token")
+            YoWork.enqueueCheck(context)
+        }
+    }
+
+    fun accepted(context: Context, token: String) = ways(context).accepted(token)
+    fun refused(context: Context) = ways(context).refused()
+    /** A Yo was taken in. */
+    fun arrived(context: Context, sentAt: Long) = ways(context).arrived(sentAt)
+    fun look(context: Context) = ways(context).look()
+    fun check(context: Context) = ways(context).check()
+    internal fun woken(context: Context) = ways(context).woken()
+    internal fun unavailable(context: Context) = ways(context).unavailable()
+    internal fun connectionStarted(context: Context) = ways(context).connectionStarted()
+    internal fun connectionRefused(context: Context) = ways(context).connectionRefused()
+    internal fun connectionLeft(context: Context) = ways(context).connectionLeft()
+    internal fun connectionEnded(context: Context) = ways(context).connectionEnded()
+
+    internal fun newEndpoint(context: Context, token: String) {
+        ways(context).endpoint(token)
+        YoWork.enqueue(context, "token")
+        YoWork.enqueueCheck(context)
+    }
+
+    /** Endpoint gone (distributor uninstalled, registration refused or ended): the hub forgets it too. */
+    internal fun lost(context: Context) {
+        val had = token(context) != null
+        ways(context).lost()
+        YoWork.cancelCheck(context)
+        if (had) YoWork.enqueue(context, "token")
     }
 
     /** Signing out: no endpoint, no connection. Whether there was an endpoint the hub may still have. */
-    @Synchronized fun unregister(context: Context): Boolean {
-        val had = forget(context)
+    fun unregister(context: Context): Boolean {
+        val had = token(context) != null
+        ways(context).signedOut()
+        YoWork.cancelCheck(context)
         UnifiedPush.unregister(context)
-        stopService(context)
         return had
     }
 
@@ -85,40 +123,29 @@ internal object Push {
         UnifiedPush.getDistributors(context).filter { it != context.packageName }.map { it to (label(context, it) ?: it) }
 
     /** The user's choice in Status › Push Via: Yo registers there and the old one lets go; the connection runs until
-     *  the hub took the new endpoint. Our own list, not the library's `tryPickDistributor`: picking in Android's
+     *  the new one woke it. Our own list, not the library's `tryPickDistributor`: picking in Android's
      *  chooser for `unifiedpush://link` took the whole system down on Android 16 (seen on the emulator). */
     fun use(context: Context, distributor: String) {
-        forget(context)
+        lost(context)
         UnifiedPush.saveDistributor(context, distributor)
         register(context)
     }
+
+    /** The chosen distributor's name while it was never opened (or was force-stopped): Android delivers it nothing, so
+     *  it cannot answer. Once it was opened, the next foreground registers again. */
+    fun unopened(context: Context): String? = UnifiedPush.getSavedDistributor(context)?.takeIf { name ->
+        runCatching {
+            context.packageManager.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0)).flags and ApplicationInfo.FLAG_STOPPED != 0
+        }.getOrDefault(false)
+    }?.let { label(context, it) ?: it }
 
     private fun label(context: Context, name: String): String? = runCatching {
         val apps = context.packageManager
         apps.getApplicationLabel(apps.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0))).toString()
     }.getOrNull()
 
-    /** Endpoint gone (distributor uninstalled, registration refused or ended): true if there was one. */
-    @Synchronized internal fun forget(context: Context): Boolean {
-        val had = token(context) != null
-        prefs(context).edit { remove(ENDPOINT); remove(ACCEPTED) }
-        return had
-    }
-
-    @Synchronized internal fun newEndpoint(context: Context, token: String) {
-        prefs(context).edit { putString(ENDPOINT, token) }
-        if (token != prefs(context).getString(ACCEPTED, null)) startService(context)
-        YoWork.enqueue(context, "token")
-    }
-
-    /** False when Android refuses it (a foreground service started from the background): the next foreground does. */
-    internal fun startService(context: Context): Boolean =
-        try { context.startForegroundService(Intent(context, YoConnectionService::class.java)); true }
-        catch (_: ForegroundServiceStartNotAllowedException) { false }
-
-    /** The distributor dropped Yo in the background and the connection could not start: nothing wakes Yo until it is
-     *  opened, so say so. Opening Yo (`register`) takes it away. */
-    internal fun showHint(context: Context) {
+    /** Neither the push app nor the connection wakes Yo until it is opened, so say so (`PushWays`). */
+    private fun showHint(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(connectionChannel(context))
         val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -162,8 +189,28 @@ internal object Push {
             setShowBadge(false)
         }
 
-    internal fun stopService(context: Context) {
-        context.stopService(Intent(context, YoConnectionService::class.java))
+    /** The phone as `PushWays` needs it. */
+    private class Phone(private val context: Context) : PushPhone {
+        override var proof: WakeProof
+            get() = prefs(context).run {
+                WakeProof(getString(ENDPOINT, null), getString(ACCEPTED, null), getString(PROVEN, null),
+                    getLong(WOKEN_AT, 0), getLong(OWED_AT, 0), getLong(SEEN_AT, 0), getBoolean(ON, true), getBoolean(HINTED, false))
+            }
+            set(value) = prefs(context).edit {
+                putString(ENDPOINT, value.endpoint); putString(ACCEPTED, value.accepted); putString(PROVEN, value.proven)
+                putLong(WOKEN_AT, value.wokenAt); putLong(OWED_AT, value.owedAt); putLong(SEEN_AT, value.seenAt)
+                putBoolean(ON, value.on); putBoolean(HINTED, value.hinted)
+            }
+        override val now get() = System.currentTimeMillis()
+        override val inFront get() = opened
+        override fun startConnection(): Boolean =
+            try { context.startForegroundService(Intent(context, YoConnectionService::class.java)); true }
+            catch (_: ForegroundServiceStartNotAllowedException) { false }
+        override fun stopConnection() { context.stopService(Intent(context, YoConnectionService::class.java)) }
+        override fun showConnection() = notificationsAllowed(context)
+        override fun hint(show: Boolean) =
+            if (show) showHint(context) else context.getSystemService(NotificationManager::class.java).cancel(HINT)
+        override fun lookIn(ms: Long, again: Boolean) = YoWork.enqueueLook(context, ms, again)
     }
 
     private fun prefs(context: Context) = context.getSharedPreferences("unifiedpush", Context.MODE_PRIVATE)
@@ -186,30 +233,26 @@ internal fun unifiedPushToken(url: String, pubKey: String?, auth: String?): Stri
 class YoUnifiedPushService : PushService() {
     override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
         val token = unifiedPushToken(endpoint.url, endpoint.pubKeySet?.pubKey, endpoint.pubKeySet?.auth)
-        if (token == null) lost() else Push.newEndpoint(this, token)
+        if (token == null) Push.lost(this) else Push.newEndpoint(this, token)
     }
 
     override fun onMessage(message: PushMessage, instance: String) {
+        if (message.decrypted) Push.woken(this) // only the hub has the keys
         YoWork.enqueue(this, "inbox", urgent = unifiedPushUrgent(message.content, message.decrypted), expedited = true)
     }
 
-    override fun onRegistrationFailed(reason: FailedReason, instance: String) = lost()
+    override fun onRegistrationFailed(reason: FailedReason, instance: String) = Push.lost(this)
 
-    override fun onUnregistered(instance: String) = lost()
+    override fun onUnregistered(instance: String) = Push.lost(this)
 
-    override fun onTempUnavailable(instance: String) {
-        Push.startService(this)
-    }
-
-    /** No endpoint any more: the hub forgets it, the connection takes over. */
-    private fun lost() {
-        if (Push.forget(this)) YoWork.enqueue(this, "token")
-        if (!Push.startService(this)) Push.showHint(this)
-    }
+    override fun onTempUnavailable(instance: String) = Push.unavailable(this)
 }
 
 class ConnectionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        // An app uninstalled (one of the few broadcasts a closed app still gets): asked for the saved distributor, the
+        // library tells `YoUnifiedPushService.onUnregistered` if it was that one.
+        if (intent.action == Intent.ACTION_PACKAGE_FULLY_REMOVED) { Push.distributorLabel(context); return }
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val app = context.applicationContext
         val pending = goAsync()
@@ -232,7 +275,7 @@ class YoConnectionService : Service() {
     override fun onCreate() {
         super.onCreate()
         val channel = Push.connectionChannel(this)
-        getSystemService(NotificationManager::class.java).run { createNotificationChannel(channel); cancel(Push.HINT) }
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val notification = Push.connectionNotification(this)
         // A restart Android refuses to promote (battery restricted): no crash, the next foreground starts it again.
         // Android 13 has no special-use type; its plain start takes the manifest's type.
@@ -240,8 +283,12 @@ class YoConnectionService : Service() {
             if (Build.VERSION.SDK_INT >= 34) startForeground(Push.CONNECTION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             else startForeground(Push.CONNECTION, notification)
             running = true
+            Push.connectionStarted(this)
         }
-        catch (_: ForegroundServiceStartNotAllowedException) { stopSelf() }
+        catch (_: ForegroundServiceStartNotAllowedException) {
+            stopSelf() // first: a start after it is a new service's
+            Push.connectionRefused(this)
+        }
     }
 
     /** Each start looks again: a start at boot before the sign-in stops, a later one after it keeps the connection. */
@@ -251,7 +298,12 @@ class YoConnectionService : Service() {
         if (running) Push.showConnection(this)
         scope.launch {
             val state = repository.state.first { !it.loading }
-            if (state.username == null || state.broken) stopSelf(startId) else repository.keepConnection(true)
+            if (state.username != null && !state.broken) repository.keepConnection(true)
+            else if (stopSelfResult(startId)) {
+                Push.connectionLeft(this@YoConnectionService)
+                // Signed in between the look and the stop: that sign-in found it running.
+                if (repository.state.value.run { username != null && !broken }) Push.register(this@YoConnectionService)
+            }
         }
         return START_STICKY
     }
@@ -268,6 +320,7 @@ class YoConnectionService : Service() {
         getSystemService(NotificationManager::class.java).cancel(Push.CONNECTION)
         scope.cancel()
         repository.keepConnection(false)
+        Push.connectionEnded(this)
         super.onDestroy()
     }
 }

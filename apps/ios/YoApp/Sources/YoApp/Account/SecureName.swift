@@ -140,14 +140,31 @@ struct RecoveryKeySheet: View {
   @State private var problem: String?
 
   @State private var confirmingNew = false
+  /// The key the account has, typed: it counts from then on, and none is made.
+  @State private var typingKey = false
+  @State private var typed = ""
+  /// The key would take another's place: asked, then the step it was for goes on.
+  @State private var replacing: Replacing?
+  /// A step begun in one turn of the screen ends with it: left or gone, nothing is shown or handed over any more.
+  @State private var turn = 0
 
   @MainActor static var createNew: String { tr("Create New Recovery Key") }
 
-  private var secured: Bool { accounts.account?.secured == true }
-  private var saved: Bool { secured && accounts.wordsSaved }
-  /// The vault keeps the key on no phone (issue #20): a saved one cannot be shown again, only replaced by a new one,
-  /// shown once.
-  private var onlyNew: Bool { secured && accounts.hasVault && words.count != 64 }
+  /// The account has a recovery key, and the one on this screen is not a new one still to be saved. With the vault its
+  /// door says so: `secured` may be a passkey alone.
+  private var hasKey: Bool { !accounts.isUnsaved(words) && accountHasKey }
+  private var accountHasKey: Bool {
+    accounts.hasVault ? accounts.vaultHasRecoveryKey : accounts.account?.secured == true
+  }
+  private var saved: Bool {
+    hasKey
+      && RecoveryRules.keySaved(
+        vault: accounts.hasVault, confirmed: accounts.vaultRecoveryKeyConfirmed, saved: accounts.wordsSaved,
+        onScreen: words.count == 64)
+  }
+  /// The vault keeps the key on no phone (issue #20), and a passkey may have brought the account back without it: it
+  /// cannot be shown again, only replaced by a new one, shown once.
+  private var onlyNew: Bool { hasKey && words.count != 64 }
 
   var body: some View {
     RecoveryScreen(
@@ -166,6 +183,13 @@ struct RecoveryKeySheet: View {
           UIPasteboard.general.string = RecoveryCode.shown(words)
           copiedKey = true
         }
+        // Seen counts as kept, as saved does: the step is ticked and Done opens.
+        .onAppear {
+          guard !saved else { return }
+          authorized = true
+          keptByShowing = true
+          accounts.markWordsSaved(true)
+        }
         .transition(.opacity.combined(with: .move(edge: .top)))
       }
     } links: {
@@ -173,6 +197,13 @@ struct RecoveryKeySheet: View {
         if saved {
           Button(Self.createNew, systemImage: "arrow.triangle.2.circlepath") { confirmingNew = true }
             .accessibilityIdentifier("recovery.createNew")
+        } else if accounts.hasVault {
+          Button(tr("Confirm Recovery Key"), systemImage: "checkmark.circle") {
+            typed = ""
+            typingKey = true
+          }
+          .disabled(busy)
+          .accessibilityIdentifier("recovery.confirm")
         }
       } else {
         if saved {
@@ -194,17 +225,43 @@ struct RecoveryKeySheet: View {
     } message: {
       Text(tr("Your saved recovery key will stop working. The new one is shown once: save it right away."))
     }
+    .replacingAlert($replacing)
+    .alert(tr("Confirm Recovery Key"), isPresented: $typingKey) {
+      TextField(tr("Recovery Key"), text: $typed)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+      Button(tr("Confirm")) { Task { await confirmTyped() } }
+      Button(tr("Cancel"), role: .cancel) { typed = "" }
+    } message: {
+      Text(tr("Enter the recovery key you saved."))
+    }
     .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: saved)
     .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: showingKey)
     // Hidden again when Yo leaves the screen, so the app switcher's snapshot does not show it.
     .onChange(of: phase) { _, now in
       if now != .active { showingKey = false }
+      // Not left yet while only inactive: the passkey's sheet, asked for a new key, makes it so too (`stillHere`).
+      if now == .background { turn += 1 }
     }
+    .onDisappear { turn += 1 }
     .onAppear {
       guard !initialized else { return }
       initialized = true
-      words = fresh ?? (secured ? RecoveryWords.load() ?? "" : accounts.secureWords())
+      words = fresh ?? (accountHasKey ? RecoveryWords.load() ?? "" : accounts.secureWords())
     }
+    // The vault heard from meanwhile: it has no recovery key, so one is made here.
+    .onChange(of: accountHasKey) { _, has in
+      if !has, words.isEmpty { words = accounts.secureWords() }
+    }
+  }
+
+  /// The step's turn of the screen goes on; waits while Yo is only inactive (the passkey's sheet still closing, the app
+  /// switcher), where a key shown would be in the switcher's picture.
+  private func stillHere(_ began: Int) async -> Bool {
+    while turn == began, UIApplication.shared.applicationState != .active {
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+    return turn == began
   }
 
   private func finish() {
@@ -213,82 +270,99 @@ struct RecoveryKeySheet: View {
 
   /// A key already saved shows or goes out again only after Face ID, once per screen.
   private func allowed(_ reason: String) async -> Bool {
-    guard saved, !authorized else { return true }
+    guard saved || onlyNew, !authorized else { return true }
     authorized = (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
     return authorized
   }
 
-  /// The words to show or save; a secured account brought back without them gets new ones.
-  private func ensureWords() async -> Bool {
-    if words.count == 64 { return true }
-    guard secured else {
+  /// Every way the key leaves this screen: saved at the hub first, and only then `give`; not saved, it stays here.
+  private func keepThen(replace: Bool = false, _ give: @escaping @MainActor () -> Void) async {
+    guard !busy else { return }
+    guard words.count == 64 else {
       problem = tr("Your recovery key isn’t on this device.")
-      return false
+      return
     }
     busy = true
     defer { busy = false }
+    let began = turn
     do {
-      words = try await accounts.newRecoveryKey()
-      return true
+      if !hasKey { try await accounts.keepWords(replace: replace) }
+      if await stillHere(began) { give() }
+    } catch let asks as RecoveryReplaces {
+      replacing = Replacing(sure: asks.sure) { Task { await keepThen(replace: true, give) } }
     } catch {
-      problem = Problems.words(for: error)
-      return false
+      problem = tr("Your recovery key was not saved. Try again.")
     }
   }
 
   private func showKey() async {
     problem = nil
-    guard await allowed(tr("Show your recovery key.")), await ensureWords() else { return }
-    showingKey = true
-    // Seen counts as kept, as saved does: the step is ticked and Done opens.
-    if !saved {
-      authorized = true
-      keptByShowing = true
-      await markSaved()
-    }
+    guard await allowed(tr("Show your recovery key.")) else { return }
+    await keepThen { showingKey = true }
   }
 
-  /// A new key in place of the one saved (issue #20: no phone keeps it), shown at once; seen counts as kept, as at
-  /// `showKey`.
+  /// A new key in place of the one saved (issue #20: no phone keeps it), shown at once.
   private func createNew() async {
     problem = nil
     guard await allowed(tr("Create a new recovery key.")) else { return }
     busy = true
+    defer { busy = false }
+    let began = turn
     do {
       words = try await accounts.newRecoveryKey()
+      if await stillHere(began) { showingKey = true }
     } catch {
-      busy = false
-      problem = Problems.words(for: error)
-      return
+      if !Passkeys.isCancellation(error) { problem = Problems.words(for: error) }
     }
-    busy = false
-    showingKey = true
-    authorized = true
-    keptByShowing = true
-    await markSaved()
+  }
+
+  private func confirmTyped() async {
+    problem = nil
+    guard !busy else { return }
+    busy = true
+    defer {
+      busy = false
+      typed = ""
+    }
+    do {
+      if try await !accounts.confirmRecoveryKey(typed) { problem = tr("That isn’t your current recovery key.") }
+    } catch {
+      problem = Problems.words(for: error)
+    }
   }
 
   private func share() async {
     problem = nil
-    guard await allowed(tr("Save your recovery key.")), await ensureWords() else { return }
-    Share.recoveryKey(name: accounts.account?.username ?? "", key: words) { completed in
-      if completed {
-        keptByShowing = false
-        authorized = true
-        Task { await markSaved() }
+    guard await allowed(tr("Save your recovery key.")) else { return }
+    await keepThen {
+      Share.recoveryKey(name: accounts.account?.username ?? "", key: words) { completed in
+        if completed {
+          keptByShowing = false
+          authorized = true
+          accounts.markWordsSaved(true)
+        }
       }
     }
   }
+}
 
-  /// Kept (shown or shared): the backup opens with the words.
-  private func markSaved() async {
-    guard !saved, words.count == 64 else { return }
-    busy = true
-    defer { busy = false }
-    do {
-      if !secured { try await accounts.keepWords() }
-      accounts.markWordsSaved(true)
-    } catch { problem = Problems.words(for: error) }
+/// A recovery key would take another's place at the hub.
+private struct Replacing {
+  let sure: Bool
+  let go: () -> Void
+}
+
+extension View {
+  fileprivate func replacingAlert(_ replacing: Binding<Replacing?>) -> some View {
+    alert(tr("Replace Recovery Key?"), isPresented: replacing.isPresent, presenting: replacing.wrappedValue) { asked in
+      Button(tr("Replace"), role: .destructive, action: asked.go)
+      Button(tr("Cancel"), role: .cancel) {}
+    } message: { asked in
+      Text(
+        asked.sure
+          ? tr("You already have a recovery key. A new one replaces it.")
+          : tr("If you already have a recovery key, a new one replaces it."))
+    }
   }
 }
 
@@ -301,6 +375,7 @@ struct PasskeySheet: View {
   /// Saved in the password manager; trying it once is left.
   @State private var created = false
   @State private var busy = false
+  @State private var replacing: Replacing?
   @State private var problem: String?
 
   private var on: Bool { accounts.account?.byPasskey == true && accounts.account?.passkeyAuth == true }
@@ -323,6 +398,7 @@ struct PasskeySheet: View {
     }
     .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: on)
     .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: created)
+    .replacingAlert($replacing)
   }
 
   private func finish() { if let close { close() } else { dismiss() } }
@@ -342,13 +418,15 @@ struct PasskeySheet: View {
     }
   }
 
-  private func checkPasskey() async {
+  private func checkPasskey(replace: Bool = false) async {
     busy = true
     defer { busy = false }
     problem = nil
     do {
-      try await accounts.checkPasskey()
+      try await accounts.checkPasskey(replace: replace)
       created = false
+    } catch let asks as RecoveryReplaces {
+      replacing = Replacing(sure: asks.sure) { Task { await checkPasskey(replace: true) } }
     } catch AccountError.tooMany {
       problem = tr("Too many tries. Try again later.")
     } catch AccountError.noPRF {

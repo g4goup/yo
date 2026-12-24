@@ -41,7 +41,8 @@ android {
         debug {
             applicationIdSuffix = ".dev"
             // A local test hub for the emulator (-PyoWearHub=http://10.0.2.2:PORT; adb settings yo_direct 1 and the
-            // hub's pins, MainActivity.kt): debug builds only, cleartext to 10.0.2.2 only (src/debug).
+            // hub's pins, MainActivity.kt): debug builds only, cleartext to 10.0.2.2 only (src/debug). Before Oy v0.8.0
+            // only: from then on a hub refuses direct requests, and the app has no OHTTP pin for a local one.
             providers.gradleProperty("yoWearHub").orNull?.let { buildConfigField("String", "HUB", "\"$it\"") }
         }
         release {
@@ -65,7 +66,7 @@ androidComponents {
 
 // The phone app's hub, transport and state storage, compiled here as they are: copied at build time, never edited, so
 // the phone app keeps its files and its builds unchanged. Their phone-only hooks are stubbed in SharedStubs.kt.
-val phoneFiles = listOf("Hub.kt", "Transport.kt", "Storage.kt")
+val phoneFiles = listOf("Hub.kt", "HubLines.kt", "Transport.kt", "Storage.kt")
 val phoneDir = rootProject.file("app/src/main/java/app/justyo/android")
 val phoneShared = tasks.register<Sync>("phoneShared") {
     // A file renamed or moved in the phone app fails here, not with a quietly missing copy.
@@ -78,11 +79,11 @@ tasks.named("preBuild") { dependsOn(":app:buildCore", phoneShared) }
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
-    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.activity:activity-compose:1.13.1")
     implementation("androidx.wear.compose:compose-material3:1.7.2")
     implementation("androidx.wear.compose:compose-foundation:1.7.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
-    implementation("com.google.zxing:core:3.5.4")
+    implementation("com.google.zxing:core:3.6.0")
 }

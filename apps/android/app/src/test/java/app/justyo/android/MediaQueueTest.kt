@@ -1,0 +1,376 @@
+package app.justyo.android
+
+import android.content.ContextWrapper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import uniffi.yo.*
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+
+/** The queue itself with a core of the test's own: photos whose friend's key changed, and an account changed meanwhile. */
+class MediaQueueTest {
+    private class Kept : Secrets {
+        val all = ConcurrentHashMap<String, ByteArray>()
+        override fun read(name: String) = all[name]
+        override fun write(name: String, value: ByteArray) { all[name] = value }
+        override fun delete(name: String) { all.remove(name) }
+        override fun names() = all.keys.toList()
+    }
+
+    /** `send` answers for the photo's number (its id's only byte). */
+    private class Core(private val user: String, val upload: (Int) -> Unit = { }, val answer: (Int) -> Unit) : YoClient(NoHandle) {
+        val asked = CopyOnWriteArrayList<Int>()
+        /** The queue's looks at the account: it is running. */
+        @Volatile var looks = 0
+        /** What it took is in its outbox only. */
+        @Volatile var waits = false
+        override fun sendWaits(target: SendTarget) =
+            if (waits) ProductWait(ProductText.WAITING_TO_SEND, ProductText.WAITING_TO_SEND, true) else null
+        override fun userId() = user.also { looks++ }
+        override fun uploadMediaTo(target: SendTarget, media: YoMedia, ciphertext: ByteArray): List<YoEvent> {
+            upload(media.id.first().toInt()); return emptyList()
+        }
+        override fun send(target: SendTarget, kind: MessageKind): List<YoEvent> {
+            val photo = (kind as MessageKind.Photo).media.id.first().toInt()
+            asked += photo
+            answer(photo)
+            return emptyList()
+        }
+        override fun close() = Unit
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val sessions = Sessions<YoClient>()
+    private val kept = Kept()
+    private val said = CopyOnWriteArrayList<String>()
+    private val queue = MediaQueue(ContextWrapper(null), kept, scope, { sessions.now }, { _, _ -> }, { }).also { queue ->
+        queue.waiting = { _, what -> said += what.name }
+        queue.sent = { _, _, _ -> said += "sent" }
+        queue.unsent = { _, on -> said += "unsent $on" }
+    }
+
+    /** Photos uploaded, about to be sent: the manifest as a launch finds it. */
+    private fun line(owner: String, vararg photos: Int, target: String = "friend", uploaded: Boolean = true) = kept.write("outbox", JSONArray(photos.map { photo ->
+        val media = YoMedia(byteArrayOf(photo.toByte()), ByteArray(1), ByteArray(1), 1u, 8u, 8u)
+        JSONObject().put("id", "$photo").put("owner", owner).put("target", target).put("media", MediaQueue.mediaJson(media))
+            .put("video", false).put("duration", 0).put("held", false).put("uploaded", uploaded).also { kept.write("out-$photo", ByteArray(1)) }
+    }).toString().toByteArray())
+
+    private suspend fun until(what: String, done: suspend () -> Boolean) = try {
+        withTimeout(10_000) { while (!done()) delay(10) }
+    } catch (e: kotlinx.coroutines.TimeoutCancellationException) { throw AssertionError("$what: $said", e) }
+
+    @Before fun clean() = Problems.clear()
+    @After fun end() { scope.cancel(); Problems.clear() }
+
+    /** The first is in the core's outbox (`Held`), the second never was (`Unconfirmed`): it waits here, said as that and
+     *  not as a failure, and goes with the confirmation, without a tap. Each once. */
+    @Test fun twoPhotosToANewKeyGoOnceItIsConfirmed() = runBlocking {
+        var confirmed = false
+        val core = Core("A") { photo ->
+            if (!confirmed) throw if (photo == 1) YoException.Held() else YoException.Unconfirmed()
+        }
+        sessions.begin(core)
+        line("A", 1, 2)
+        queue.wake()
+        until("both told") { said.size == 2 }
+        assertEquals(listOf("CONFIRM_NEW_KEY", "CONFIRM_NEW_KEY"), said)
+        assertEquals("in the core's outbox: not sent, no toast", false, queue.went("1"))
+        assertEquals("in line here: the same", false, queue.went("2"))
+        assertNull("nothing failed", Problems.text.value)
+        assertTrue("still in line", queue.isWaiting("2"))
+
+        // Looked at again meanwhile (a Yo came, Yo opened): neither told again nor asked of the core.
+        queue.wake(); delay(200)
+        assertEquals(listOf(1, 2), core.asked)
+
+        confirmed = true
+        queue.confirmed("friend") // `Repository.confirm`
+        until("the second went") { said.last() == "sent" }
+        assertEquals(true, queue.went("2"))
+        assertEquals("the first is the outbox's, never sent again", listOf(1, 2, 2), core.asked)
+        assertEquals(listOf("CONFIRM_NEW_KEY", "CONFIRM_NEW_KEY", "sent"), said)
+    }
+
+    /** Past the hub's limit (`429`): the photo waits for the hub, never "Not Sent", and goes by itself. */
+    @Test fun aPhotoPastTheHubsLimitWaitsAndGoes() = pastTheLimit { android.os.SystemClock.now += Backoff.waitMs(1) + 1 }
+
+    /** A tap on the banner ("Too Many Tries") sends it now, not after its wait. */
+    @Test fun aTapSendsWhatWaitsForTheHubNow() = pastTheLimit { queue.retry() }
+
+    private fun pastTheLimit(then: suspend () -> Unit) = runBlocking {
+        var limited = true
+        val uploads = CopyOnWriteArrayList<Int>()
+        sessions.begin(Core("A", upload = { uploads += it; if (limited) throw YoException.Refused(429.toUShort()) }) { })
+        line("A", 1, uploaded = false)
+        queue.wake()
+        until("told") { said.isNotEmpty() }
+        assertEquals("not sent yet", false, queue.went("1"))
+        queue.wake(); delay(1_500)
+        assertEquals("never asked again before its time", listOf(1), uploads)
+        limited = false
+        then()
+        until("went") { queue.went("1") == true }
+        assertEquals(listOf("WAITING_TO_SEND", "sent"), said)
+        assertEquals(listOf(1, 1), uploads)
+    }
+
+    /** Without a network it never is "Not Sent", however often it was tried, and goes as one comes, not after its wait. */
+    @Test fun aPhotoWithoutANetworkGoesAsOneComes() = runBlocking {
+        var offline = true
+        val uploads = CopyOnWriteArrayList<Int>()
+        sessions.begin(Core("A", upload = { uploads += it; if (offline) throw YoException.Network("gone") }) { })
+        line("A", 1, uploaded = false)
+        queue.wake()
+        for (tries in 1..Backoff.UPLOAD_TRIES * 2) {
+            until("try $tries") { uploads.size == tries && queue.went("1") == false }
+            if (tries < Backoff.UPLOAD_TRIES * 2) queue.connected()
+        }
+        assertEquals("told once", listOf("WAITING_TO_SEND"), said)
+        offline = false
+        queue.connected()
+        until("went") { queue.went("1") == true }
+        assertEquals(listOf("WAITING_TO_SEND", "sent"), said)
+    }
+
+    /** The network comes while a try is still on the one before, the photo's first or a later one: that try's end says
+     *  nothing, and it goes again at once, not after its wait. The clock stands still. */
+    @Test fun aNetworkThatComesDuringATryIsNotMissed() = runBlocking {
+        for (sends in listOf(false, true)) for (before in 0..1) {
+            said.clear()
+            val (trying, over) = CountDownLatch(1) to CountDownLatch(1)
+            val tries = java.util.concurrent.atomic.AtomicInteger()
+            val answer = { _: Int ->
+                val at = tries.getAndIncrement()
+                if (at < before) throw YoException.Network("none")
+                if (at == before) { trying.countDown(); over.await(); throw YoException.Network("the one before") }
+            }
+            sessions.begin(if (sends) Core("A", answer = answer) else Core("A", upload = answer) { })
+            line("A", 1, uploaded = sends)
+            queue.wake()
+            if (before > 0) { until("waits") { said.size == 1 }; queue.connected() }
+            trying.await()
+            queue.connected()
+            over.countDown()
+            until("went, a send $sends, $before before") { queue.went("1") == true }
+            assertEquals(before + 2, tries.get())
+            assertEquals(List(before) { "WAITING_TO_SEND" } + "sent", said)
+            sessions.end(); queue.clear(); kept.all.clear()
+        }
+    }
+
+    /** Back in front, Yo asks for what met no network at once and by itself: a network may have come unheard. */
+    @Test fun backInFrontItGoesAtOnce() {
+        val repository = java.io.File("src/main/java/app/justyo/android/Repository.kt").readText()
+        val active = repository.substringAfter("    fun active(on: Boolean) {\n").substringBefore("\n    }\n")
+        assertTrue(active, "\n        if (on && client != null) command { media.connected() }\n" in active)
+    }
+
+    /** One that waits, and one uploaded behind it, is not "Sending" on its bar; one under its undo ring or going is. */
+    @Test fun whatWaitsIsNotSending() = runBlocking {
+        var answer: Exception? = YoException.Network("gone")
+        sessions.begin(Core("A") { answer?.let { throw it } })
+        line("A", 1, 2)
+        queue.load()
+        assertEquals(listOf("1", "2"), queue.thumbnails.value["friend"]?.map { it.id })
+        queue.wake()
+        until("waits") { said == listOf("WAITING_TO_SEND") }
+        assertEquals(emptyMap<String, Any>(), queue.thumbnails.value)
+        answer = null
+        queue.connected()
+        until("both went") { queue.went("2") == true }
+        assertEquals(emptyMap<String, Any>(), queue.thumbnails.value)
+    }
+
+    /** Nothing could be saved for now: it waits, so the banner does not say "Not Sent". */
+    @Test fun whatIsTriedAgainIsNotSaidToBeNotSent() = runBlocking {
+        sessions.begin(Core("A", upload = { throw YoException.Save("busy") }) { })
+        line("A", 1, uploaded = false)
+        queue.wake()
+        until("waits") { said == listOf("WAITING_TO_SEND") }
+        assertEquals(productProblemText(ProductProblem.FAILED, Words), Problems.text.value)
+    }
+
+    /** A hub that only answers errors: "Waiting to Send" up to the last try, then it waits for a tap, which sends it. */
+    @Test fun aHubThatOnlyAnswersErrorsEndsInATap() = runBlocking {
+        var broken = true
+        val uploads = CopyOnWriteArrayList<Int>()
+        sessions.begin(Core("A", upload = { uploads += it; if (broken) throw YoException.Refused(503.toUShort()) }) { })
+        line("A", 1, uploaded = false)
+        // Two tries are left as Yo starts.
+        val saved = JSONArray(String(kept.all.getValue("outbox")))
+        saved.getJSONObject(0).put("missed", true).put("tries", Backoff.UPLOAD_TRIES - 2)
+        kept.write("outbox", saved.toString().toByteArray())
+        queue.wake()
+        until("waits") { said == listOf("WAITING_TO_SEND") }
+        android.os.SystemClock.now += Backoff.waitMs(Backoff.UPLOAD_TRIES) + 1
+        until("its last") { said == listOf("WAITING_TO_SEND", "unsent true") }
+        android.os.SystemClock.now += Backoff.waitMs(Backoff.UPLOAD_TRIES) + 1
+        queue.connected(); queue.wake(); delay(1_500)
+        assertEquals("not by itself any more", 2, uploads.size)
+        broken = false
+        queue.retry("friend")
+        until("went") { queue.went("1") == true }
+        assertEquals(listOf("WAITING_TO_SEND", "unsent true", "sent", "unsent false").sorted(), said.sorted())
+    }
+
+    /** The core took it, the hub did not yet (no network, a limit): whoever shared it is not told that it went. */
+    @Test fun oneInTheOutboxOnlyHasNotGone() = runBlocking {
+        val core = Core("A") { }.also { it.waits = true }
+        sessions.begin(core)
+        line("A", 1)
+        queue.wake()
+        until("taken") { said == listOf("sent") }
+        assertEquals(false, queue.went("1"))
+    }
+
+    /** Confirmed on another device: found at a wake after a while. */
+    @Test fun aKeyConfirmedElsewhereIsFound() = runBlocking {
+        var confirmed = false
+        sessions.begin(Core("A") { if (!confirmed) throw YoException.Unconfirmed() })
+        line("A", 1)
+        queue.wake()
+        until("waits") { said.size == 1 }
+        confirmed = true
+        android.os.SystemClock.now += Backoff.CONFIRM_MS + 1
+        queue.wake()
+        until("went") { queue.went("1") == true }
+    }
+
+    /** Whether the queue is at rest: after its last look (2 s after the try) none at the account any more, as it would have
+     *  4 s later. */
+    private suspend fun rests(core: Core): Boolean { delay(3_000); val before = core.looks; delay(5_000); return core.looks == before }
+
+    /** Only the hub's word, no new network: tried again, but not over and over. */
+    @Test fun theHubsWordAloneIsBounded() = runBlocking {
+        val uploads = CopyOnWriteArrayList<Int>()
+        sessions.begin(Core("A", upload = { uploads += it; throw YoException.Network("gone") }) { })
+        line("A", 1, uploaded = false)
+        queue.wake()
+        until("told") { said.isNotEmpty() }
+        repeat(30) { queue.connected(sure = false); delay(20) }
+        assertTrue("tried again: ${uploads.size}", uploads.size in 2 until Backoff.UPLOAD_TRIES)
+        assertEquals("told once, never as not sent", listOf("WAITING_TO_SEND"), said)
+    }
+
+    /** It waited for their key, was asked again and met no connection: it waits for that now, says so, and goes. */
+    @Test fun aWaitOverIsNoWait() = runBlocking {
+        var answer: Exception? = YoException.Unconfirmed()
+        val core = Core("A") { answer?.let { throw it } }
+        sessions.begin(core)
+        line("A", 1)
+        queue.wake()
+        until("waits") { said.size == 1 }
+        answer = YoException.Network("gone")
+        android.os.SystemClock.now += Backoff.CONFIRM_MS + 1
+        queue.wake()
+        until("told what it waits for now") { said == listOf("CONFIRM_NEW_KEY", "WAITING_TO_SEND") }
+        answer = null
+        android.os.SystemClock.now += Backoff.waitMs(1) + 1
+        until("went by itself") { queue.went("1") == true }
+    }
+
+    /** Its upload waited for their update; once it is up it is on its way, before its Yo's answer. */
+    @Test fun anUploadThatWaitedIsOnItsWayOnceUp() = runBlocking {
+        var old = true
+        val (sending, over) = CountDownLatch(1) to CountDownLatch(1)
+        sessions.begin(Core("A", upload = { if (old) throw YoException.Outdated() }) { sending.countDown(); over.await() })
+        line("A", 1, uploaded = false)
+        queue.wake()
+        until("waits") { said.size == 1 }
+        assertEquals(false, queue.went("1"))
+        old = false
+        android.os.SystemClock.now += Backoff.CONFIRM_MS + 1
+        queue.wake()
+        sending.await()
+        assertNull(queue.went("1"))
+        over.countDown()
+        until("went") { queue.went("1") == true }
+    }
+
+    /** One behind it to the same friend waits with it: told so at once, and the queue rests. */
+    @Test fun whatIsBehindAWaitingOneWaitsWithIt() = runBlocking {
+        val core = Core("A") { throw YoException.Unconfirmed() }
+        sessions.begin(core)
+        line("A", 1, 2)
+        queue.wake()
+        until("waits") { said.size == 1 }
+        assertEquals("behind it", false, queue.went("2"))
+        assertTrue("at rest", rests(core))
+        assertEquals("never passes it", listOf(1), core.asked)
+    }
+
+    /** The same behind one that waits for a tap. */
+    @Test fun whatIsBehindARefusedOneKeepsNothingAwake() = runBlocking {
+        val core = Core("A") { throw YoException.Refused(400u) }
+        sessions.begin(core)
+        line("A", 1, 2)
+        queue.wake()
+        until("refused") { "unsent true" in said }
+        assertEquals(false, queue.went("2"))
+        assertTrue("at rest", rests(core))
+    }
+
+    /** In a group it was one member's key: confirmed there, the group's photo goes too; still another's: not told twice. */
+    @Test fun aConfirmedKeyLetsTheGroupsPhotosGo() = runBlocking {
+        var left = 2
+        val core = Core("A") { if (left > 0) throw YoException.Unconfirmed() }
+        sessions.begin(core)
+        line("A", 1, target = "group:ab")
+        queue.wake()
+        until("waits") { said.size == 1 }
+        left = 1
+        queue.confirmed("friend")
+        until("asked again") { core.asked.size == 2 }
+        delay(200)
+        assertEquals("told once", listOf("CONFIRM_NEW_KEY"), said)
+        left = 0
+        queue.confirmed("other")
+        until("went") { queue.went("1") == true }
+        assertEquals(listOf("CONFIRM_NEW_KEY", "sent"), said.filter { !it.startsWith("unsent") })
+    }
+
+    /** The first account's photo ends after it is signed out and the next one in: nothing of it is told to that one. */
+    @Test fun anAccountChangedDuringASendIsToldNothingOfIt() = runBlocking {
+        for (end in listOf(YoException.Closed(), YoException.Network("gone"), YoException.Unconfirmed())) {
+            val (sending, over) = CountDownLatch(1) to CountDownLatch(1)
+            sessions.begin(Core("A") { sending.countDown(); over.await(); throw end })
+            line("A", 1)
+            queue.wake()
+            sending.await()
+            // As `Repository.signOut`: the session first, the queue once its turn comes.
+            sessions.end()
+            sessions.begin(Core("B") { })
+            over.countDown()
+            delay(300)
+            assertNull("$end before the queue is cleared", Problems.text.value)
+            queue.clear(); kept.all.clear()
+            delay(100)
+            assertNull("$end after", Problems.text.value)
+            assertEquals("$end", emptyList<String>(), said)
+        }
+    }
+
+    @Test fun whatWaitsIsNoFailure() {
+        assertEquals(true, waitOf(YoException.Held())?.queued)
+        assertEquals(true, waitOf(YoException.Outdated())?.queued)
+        assertEquals("never queued", false, waitOf(YoException.Unconfirmed())?.queued)
+        for (failed in listOf(YoException.Blocked(), YoException.Replaced(), YoException.Network("gone"), java.io.IOException())) {
+            assertNull("$failed", waitOf(failed))
+        }
+    }
+}

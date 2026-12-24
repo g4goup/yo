@@ -87,6 +87,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.yo.MessageKind
+import uniffi.yo.ProductLanguage
+import uniffi.yo.ProductText
+import uniffi.yo.StateDb
 import uniffi.yo.StateDiagnostics
 import uniffi.yo.YoClient
 import uniffi.yo.YoContact
@@ -95,6 +98,9 @@ import uniffi.yo.YoException
 import uniffi.yo.YoLinked
 import uniffi.yo.linkStart
 import uniffi.yo.linkWait
+import uniffi.yo.listBarTitle
+import uniffi.yo.productText
+import uniffi.yo.productWaitOf
 import uniffi.yo.sendTarget
 
 private const val TAG = "YoWear"
@@ -104,7 +110,13 @@ private val RowColors = listOf(
     0xFF16A085, 0xFFF1C40F, 0xFF2980B9, 0xFF8E44AD,
 ).map { Color(it) }
 
-internal data class WatchFriend(val user: String, val name: String, val color: Int?)
+/** [bot]: a service, "/" before its name, as on the phones. */
+internal data class WatchFriend(val user: String, val name: String, val color: Int?, val bot: Boolean = false) {
+    val title get() = listBarTitle(name, false, bot)
+}
+
+/** No name known here: asked of the hub (`askNames`). */
+private val UNNAMED by lazy { productText(ProductText.YO_USER, ProductLanguage.ENGLISH) }
 
 internal sealed interface LinkStep {
     data object Starting : LinkStep
@@ -210,7 +222,7 @@ internal class WatchSession(private val context: Context) {
                 if (!coreState.exists()) return@withContext null
                 val db = coreState.database(key)
                 // A registration saved but not finished (a lost answer, the app killed) resumes in openDb.
-                if (db.hasState()) YoClient.openDb(transport, db, key, false, null).also(::pin) else null
+                reopened(db, key)?.also(::pin)
             }
             if (restored != null) {
                 attach(restored)
@@ -219,9 +231,26 @@ internal class WatchSession(private val context: Context) {
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: YoException.DeviceLimit) {
+            full(e)
         } catch (e: Exception) {
             mutable.update { it.copy(screen = WatchScreen.Error(errorText(e))) }
         }
+    }
+
+    /** The saved state's client; null when there is none, also when a registration waiting there never reached the hub
+     *  (the core lets it go: `openDb`). */
+    private fun reopened(db: StateDb, key: ByteArray): YoClient? {
+        if (!db.hasState()) return null
+        return try { YoClient.openDb(transport, db, key, false, null) }
+        catch (e: YoException.State) { if (db.hasState()) throw e else null }
+    }
+
+    /** The account is full, and the watch lets none be chosen to go: its code may be good no longer once a place is
+     *  free, so Try Again shows a new one. */
+    private fun full(e: YoException.DeviceLimit) {
+        pendingBundle = null
+        mutable.update { it.copy(screen = WatchScreen.Link(LinkStep.Error(errorText(e), retryRegister = false))) }
     }
 
     private suspend fun attach(c: YoClient) {
@@ -235,7 +264,14 @@ internal class WatchSession(private val context: Context) {
             runCatching { loadFriends(c) }.getOrNull()
         }
         mutable.update { it.copy(screen = WatchScreen.Friends, friends = initialFriends ?: it.friends) }
+        askNames(c)
         startSyncIfReady()
+        // Not in the vault, or not yet: linked with the answer lost, or the account got one since. One request a start,
+        // once the friends are shown; the key is there after one of the account's devices let this one in.
+        if (!runCatching { c.hasVault() }.getOrDefault(true)) scope.launch(Dispatchers.IO) {
+            runCatching { c.vaultSync() }.onFailure { Log.w(TAG, "vault sync: $it") }
+            if (c === client && c.hasVault()) runCatching { loadFriends(c) }.onSuccess { friends -> mutable.update { it.copy(friends = friends) } }
+        }
     }
 
     fun startLink() {
@@ -300,11 +336,9 @@ internal class WatchSession(private val context: Context) {
             val c = withContext(Dispatchers.IO) {
                 val key = vault.secret("state-key")
                 val db = coreState.database(key)
-                // A retry after a registration that was saved but not answered resumes it: v2's admit token is
-                // good once.
-                val registered = if (db.hasState()) {
-                    YoClient.openDb(transport, db, key, false, null)
-                } else if (linked.vault != null) {
+                // A retry after a registration that was saved but not answered goes on with it (the core): v2's admit
+                // token is good once, and the vault key comes only to a device that offered its mailbox.
+                val registered = if (linked.vault != null) {
                     // Link v2 into an account with a vault: no keychain door on the watch. The watch holds the vault
                     // key like any linked device, so its state has the vault's contents, the recovery key among
                     // them: a watch that may not have them needs another kind of device (owner decision, #31).
@@ -323,6 +357,8 @@ internal class WatchSession(private val context: Context) {
             attach(c)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: YoException.DeviceLimit) {
+            full(e)
         } catch (e: Exception) {
             mutable.update { it.copy(screen = WatchScreen.Link(LinkStep.Error(errorText(e), retryRegister = true))) }
         }
@@ -336,14 +372,18 @@ internal class WatchSession(private val context: Context) {
                 if (c !== client) return@withLock
                 try {
                     val events = c.send(sendTarget(friend.user), MessageKind.Yo)
+                    // Not at the hub yet: said so, as on the phone.
+                    val waits = c.sendWaits(sendTarget(friend.user))
                     if (events.isNotEmpty()) try { absorb(c, events) } catch (_: YoException.State) {}
-                    flashStatus(friend.user, "Sent Yo!")
+                    flashStatus(friend.user, waits?.let { productText(it.short, ProductLanguage.ENGLISH) } ?: "Sent Yo!")
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: YoException.Replaced) {
                     handleReplaced(c)
-                } catch (_: Exception) {
-                    flashStatus(friend.user, "Not Sent")
+                } catch (e: Exception) {
+                    // It waits for their new key or their update: said so, as on the phone.
+                    val wait = (e as? YoException)?.let(::productWaitOf)
+                    flashStatus(friend.user, wait?.let { productText(it.short, ProductLanguage.ENGLISH) } ?: "Not Sent")
                 }
             }
         }
@@ -436,7 +476,7 @@ internal class WatchSession(private val context: Context) {
                 ?: byUser[sender]?.name?.takeIf { it.isNotBlank() }
                 ?: contact?.name?.takeIf { it.isNotBlank() }
                 ?: contact?.handles?.firstOrNull()?.takeIf { it.isNotBlank() }
-                ?: sender.take(8)
+                ?: UNNAMED
         }
         c.acknowledge(events)
         // Photos and videos: this watch never shows them, so its fetch of each is done at once at the hub, else every
@@ -461,12 +501,36 @@ internal class WatchSession(private val context: Context) {
                 lastYoFrom = receivedFrom ?: state.lastYoFrom,
             )
         }
+        askNames(c)
         if (receivedFrom != null) vibrate()
+    }
+
+    private val askedNames = mutableSetOf<String>()
+
+    /** Kept without a name by a device of before, and nothing here knows it: the hub is asked, once a start (as the
+     *  phones), and the name kept for every device. */
+    private fun askNames(c: YoClient) {
+        val due = synchronized(askedNames) {
+            state.value.friends.filter { it.name == UNNAMED && askedNames.add(it.user) }
+        }
+        if (due.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            var found = false
+            for (friend in due) runCatching {
+                val name = c.whois(friend.user)?.username?.takeIf { it.isNotBlank() } ?: return@runCatching
+                c.setFriend(friend.user, name, friend.color?.toUByte())
+                found = true
+            }
+            if (!found) return@launch
+            runCatching { c.writeStorage() }
+            if (c === client) runCatching { refreshFriends(c) }
+        }
     }
 
     private fun refreshFriends(c: YoClient) {
         val refreshed = loadFriends(c)
         mutable.update { if (it.friends == refreshed) it else it.copy(friends = refreshed) }
+        askNames(c)
     }
 
     private fun loadFriends(c: YoClient): List<WatchFriend> {
@@ -481,13 +545,13 @@ internal class WatchSession(private val context: Context) {
             val name = kept?.name?.takeIf { it.isNotBlank() }
                 ?: contact.name?.takeIf { it.isNotBlank() }
                 ?: contact.handles.firstOrNull()?.takeIf { it.isNotBlank() }
-                ?: contact.user.take(8)
-            result[contact.user] = WatchFriend(contact.user, name, kept?.color?.toInt())
+                ?: UNNAMED
+            result[contact.user] = WatchFriend(contact.user, name, kept?.color?.toInt(), contact.bot)
         }
         for (kept in stored.values) {
             if (kept.blocked || kept.user in result) continue
-            val name = kept.name?.takeIf { it.isNotBlank() } ?: kept.user.take(8)
-            result[kept.user] = WatchFriend(kept.user, name, kept.color?.toInt())
+            val name = kept.name?.takeIf { it.isNotBlank() } ?: UNNAMED
+            result[kept.user] = WatchFriend(kept.user, name, kept.color?.toInt(), kept.bot)
         }
         return result.values.sortedBy { it.name.lowercase() }
     }
@@ -515,15 +579,12 @@ internal class WatchSession(private val context: Context) {
 
     private fun pin(c: YoClient) {
         // A debug build against a local test hub (-PyoWearHub) takes that hub's pins from adb settings.
-        if (readDebugSetting("yo_hub_keys") != null) {
-            val hubKeys = readDebugList("yo_hub_keys").map(::decodeUrl)
+        if (readDebugSetting("yo_trust_roots") != null) {
             val trustRoots = readDebugList("yo_trust_roots").map(::decodeUrl)
             val zkParams = readDebugSetting("yo_zk_params")?.let(::decodeUrl)
-            if (hubKeys.isNotEmpty()) c.setHubKeys(hubKeys)
             if (trustRoots.isNotEmpty()) c.setTrustRoots(trustRoots)
             if (zkParams != null) c.setZkParams(zkParams)
         } else {
-            c.setHubKeys(Hub.hubKeys.map(::decodeUrl))
             c.setTrustRoots(Hub.roots.map(::decodeUrl))
             c.setZkParams(decodeUrl(Hub.groupParams))
         }
@@ -548,8 +609,14 @@ internal class WatchSession(private val context: Context) {
 
     private fun errorText(e: Exception): String = when (e) {
         is YoException.Network -> "Can't reach Yo"
-        is YoException.Refused -> "Refused (${e.status})"
+        is YoException.Refused -> if (e.status.toInt().let { it == 429 || it >= 500 }) "Can't reach Yo" else "Refused (${e.status})"
         is YoException.State -> "Account unavailable"
+        // Fewer than 16 listed: the hub gives the place of a removed one again only after ten minutes (as the phones say).
+        is YoException.DeviceLimit -> if (e.devices.size < 16) {
+            "The place of a device you removed is free after 10 minutes. Try again then."
+        } else {
+            "Your account has 16 devices. Remove one on your phone, then try again."
+        }
         else -> e.message?.takeIf { it.isNotBlank() } ?: "Something went wrong"
     }
 
@@ -793,7 +860,7 @@ private fun FriendsScreen(
                             ),
                             label = {
                                 Text(
-                                    text = friend.name,
+                                    text = friend.title,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )

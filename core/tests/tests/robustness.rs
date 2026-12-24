@@ -5,7 +5,7 @@ use oyip::net::api;
 use std::sync::{Arc, Mutex};
 use yo_core::SendYo;
 use yo_core::{Client, Content, Event, Store};
-use yo_tests::{deliver_raw, new_phone, random_u64, register, user_of, username, Fault, Http, TestHub};
+use yo_tests::{deliver_raw, new_phone, random_u64, register, user_of, username, Fault, Http, Inside, TestHub};
 
 fn yos(events: &[Event]) -> usize {
     events.iter().filter(|e| matches!(e, Event::Message { content: Content::Yo, .. })).count()
@@ -46,13 +46,17 @@ fn a_passing_refusal_does_not_drop_a_first_message() {
     let mut b = register(hb.clone(), &pb, None);
     a.send_yo(&pb).unwrap();
     // B's check of A's identity hits a rate limit: the first message is kept on B's device for later (spec 3.2),
-    // the inbox goes on.
+    // the inbox goes on. Nobody is asked for a minute; then it comes, once.
     hb.fault("/v1/lookup", Fault::Answer(429));
     assert_eq!(yos(&b.sync(0).unwrap()), 0);
+    assert_eq!(yos(&b.sync(0).unwrap()), 0, "not asked again within the limit's time");
+    assert_eq!(b.deferred(), 1);
+    b.pass_time_for_tests(60_000);
     let events = b.sync(0).unwrap();
     assert!(events.contains(&Event::NewChat { user: user_of(&pa) }));
     assert_eq!(yos(&events), 1);
-    assert_eq!(b.dropped(), 0, "{:?}", b.drop_reasons());
+    assert_eq!((b.deferred(), b.dropped()), (0, 0), "{:?}", b.drop_reasons());
+    assert_eq!(yos(&b.sync(0).unwrap()), 0);
 }
 
 #[test]
@@ -113,7 +117,7 @@ fn a_long_poll_cut_off_leaves_nothing_behind() {
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    assert!(request.send().unwrap_err().is_timeout());
+    assert_eq!(request.inside().err().as_deref(), Some(yo_tests::TIMED_OUT));
     assert!(nothing_under_way(&hub), "{:?}", hub.hub.under_way());
 }
 
@@ -271,6 +275,11 @@ fn a_first_yo_the_hub_cannot_look_up_now_goes_when_tried_again() {
     ha.fault(api::LOOKUP, Fault::Answer(429));
     let error = a.send_yo(&pb).unwrap_err();
     assert!(yo_core::retry_later(&error), "{error:?}: kept and tried again");
+    // Not into the limit: refused here for its time, the hub is not asked.
+    let asked = ha.recorded.lock().unwrap().iter().filter(|r| r.1 == api::LOOKUP).count();
+    assert!(matches!(a.send_yo(&pb), Err(yo_core::Error::Limited(_))));
+    assert_eq!(ha.recorded.lock().unwrap().iter().filter(|r| r.1 == api::LOOKUP).count(), asked);
+    a.pass_time_for_tests(60_000);
     a.send_yo(&pb).unwrap();
     let yos = b.sync(0).unwrap().iter().filter(|e| matches!(e, Event::Message { content: Content::Yo, .. })).count();
     assert_eq!(yos, 1);
@@ -311,7 +320,8 @@ fn a_send_the_hub_cannot_take_now_succeeds_and_waits() {
     a.send_yo(&pb).expect("queued behind the limit");
     a.sync(0).unwrap();
     assert_eq!((posts(&ha), a.waiting_unheld()), (before, 2), "never retried into the limit, the banner says so");
-    a.pass_time_for_tests(5_000);
+    // The 5 s and the most added by chance, so not all of one address come back at once.
+    a.pass_time_for_tests(6_250);
     // Two faults: the first Yo's next try (before the second goes) and the next round's.
     ha.fault(&path, Fault::Answer(503));
     ha.fault(&path, Fault::Answer(507));

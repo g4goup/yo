@@ -39,7 +39,12 @@ fn attestation_schedule_survives_reopen() {
     let key = [7; 32];
     // Direct, whatever another test set the global hub to meanwhile (`HUB_TEST`).
     let _one = HUB_TEST.lock().unwrap_or_else(PoisonError::into_inner);
-    let open = || StateDb(Arc::new(yo_core::statedb::StateDb::open_fresh(&path, key, Arc::new(|_| {})).unwrap()));
+    let open = || {
+        StateDb(
+            Arc::new(yo_core::statedb::StateDb::open_fresh(&path, key, Arc::new(|_| {})).unwrap()),
+            Default::default(),
+        )
+    };
     let shared = Shared::new(&open(), None, None);
     let state = yo_core::state::State::default();
     let transport = Arc::new(Http(Arc::new(Hub(204, vec![]))));
@@ -96,6 +101,37 @@ impl HttpTransport for Seen {
     }
 
     fn opened(&self, _: String, _: String, _: u16) {}
+}
+
+/// The hub's limit by address, however it was told, is "too many tries" to the apps: never no connection, and tried
+/// again by itself.
+#[test]
+fn a_limit_is_no_network_failure() {
+    let limited = YoError::from(yo_core::Error::Limited(5_000));
+    assert!(matches!(limited, YoError::Refused { status: 429 }), "{limited:?}");
+    assert!(retry_later(&limited));
+    // What an app keeps waits for the hub; the core queued nothing with that error.
+    let wait = crate::product::product_media_wait_of(&limited).expect("it waits");
+    assert_eq!((wait.text, wait.queued), (yo_ui::Text::WaitingToSend, false));
+    assert!(crate::product::product_wait_of(&limited).is_none());
+    let held = crate::product::product_media_wait_of(&YoError::Held).expect("as a Yo");
+    assert!(held.queued);
+}
+
+/// What an app's line of photos and videos tries again by itself waits to be sent; what is refused, or needs a newer app,
+/// does not.
+#[test]
+fn media_that_is_tried_again_waits() {
+    let text = |error: &YoError| crate::product::product_media_wait_of(error).map(|wait| wait.text);
+    let refused = |status| YoError::Refused { status };
+    let gone = || YoError::Network { message: "gone".into() };
+    for passing in [gone(), YoError::Save { message: "Full".into() }, refused(408), refused(503), refused(507)] {
+        assert_eq!(text(&passing), Some(yo_ui::Text::WaitingToSend), "{passing:?}");
+        assert!(crate::product::product_wait_of(&passing).is_none(), "a Yo is never told that: {passing:?}");
+    }
+    for over in [refused(400), refused(413), refused(426), YoError::Blocked, YoError::NotOnYo] {
+        assert_eq!(text(&over), None, "{over:?}");
+    }
 }
 
 /// One test at a time that sets the global hub (`use_hub`): another test's answers must not go wrapped meanwhile.

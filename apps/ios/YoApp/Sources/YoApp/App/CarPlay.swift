@@ -108,6 +108,8 @@ final class CarPlayList {
         if group { take(model.senderNamed(now: now, user: yo.senderUser, name: yo.senderName)) }
         // A photo or video as a Yo: it is seen on the iPhone, never here, so no sign stays on the bar.
         take(model.received(now: now, id: yo.bar, kind: .yo, token: yo.id, sender: group ? yo.senderUser : nil))
+      case .sent(let note) where note.waits == true:
+        take(model.notice(now: now, id: note.to, text: Inbox.requestWaiting, rise: true))
       case .sent(let note):
         take(model.sendFinished(now: now, id: note.to, kind: .yo))
       }
@@ -174,11 +176,14 @@ final class CarPlayList {
     // Noted before it goes: its note (IntentSent) may come before the send returns.
     let started = Date.now
     ownSends.append((friend.to, started))
-    if (try? await YoSend.send(to: friend.to, owner: owner)) != nil {
+    do {
+      try await YoSend.send(to: friend.to, owner: owner)
       take(model.sendFinished(now: now, id: friend.to, kind: .yo))
-    } else {
+    } catch let failed as YoIntentError where failed.waitsToSend {
+      take(model.notice(now: now, id: friend.to, text: Inbox.requestWaiting, rise: true))
+    } catch {
       ownSends.removeAll { $0.to == friend.to && $0.at == started }
-      take(model.sendFailed(now: now, id: friend.to, text: BarSendText.notSent))
+      take(model.sendFailed(now: now, id: friend.to, text: YoIntentError.words(for: error)))
     }
   }
 }

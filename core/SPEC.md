@@ -88,11 +88,11 @@ are OyIP's; the minimums are Yo's (`[apps.yo.names]`). An operator may override 
 | `min` | 3 | unused | the minimum for everyone while `attest` is off |
 | `attest` | false | true | whether the minimum depends on attestation |
 | `min_attested` | 4 | 4 | while `attest` is on: with a valid attestation (§4.2) |
-| `min_unattested` | 8 | 4 | while `attest` is on: without |
+| `min_unattested` | 8 | 8 | while `attest` is on: without |
 
-So a new name on Yo's hub has at least 4 characters today, on every client. The minimum follows trust signals such as
-device attestation and may change at any time: clients take it from `Yo-Name-Min` and never fix it. Short names are
-meant for people, longer ones for bot and CLI accounts (planned). Names already taken stay valid.
+So a new name on Yo's hub has at least 4 characters today with a valid attestation and 8 without. The minimum follows
+trust signals such as device attestation and may change at any time: clients take it from `Yo-Name-Min` and never fix
+it. Short names are meant for people, longer ones for bot and CLI accounts (planned). Names already taken stay valid.
 
 ### 2.3 Verification
 
@@ -131,7 +131,9 @@ only, never Yo's live app); Yo's section sets none. In Yo:
   Google Block Store, automatic; none in the floss build). The synced keychain item holds only the keychain door's
   secret (item version 4), never the account key or the recovery key. In the dry run the item of before stays the
   account's until day X; the door's secret waits beside it, on iOS in a synced item of its own, on Android on the phone
-  only.
+  only. The account key goes into the item without asking the hub, unless this device knows by itself that the account is
+  its vault's (`in_vault`: linked into one, or the old path off): then only a door does, and until it has one the item
+  stays as it is and the app says that there is no backup. A door in the item is never replaced by the account key.
 - **Migration.** At each start the app runs the one-time step where the hub offers the vault; the item is rewritten as a
   door item only after the core checked the vault at the hub. A new phone comes back through the keychain door on its
   own (Android: with a tap on the saved account); typing the recovery key or using a passkey tries the vault's door
@@ -186,7 +188,8 @@ Media { opaque id[16], key[32], sha256[32]; uint32 size; uint16 width, height; }
 key after viewing. They SHOULD NOT resend a `Media` among the last 64 per recipient; new members still get theirs.
 
 **Shown.** A Yo (type 1, with a photo or video or not) is Yo's one shown type (OyIP §3.2): it carries the profile key
-(§3.3), is urgent (§4.2; its own-account copies not), counts as unread and gets a receipt. Connect (14) is not shown.
+(§3.3), is urgent (§4.2; its own-account copies not), counts as unread and gets a receipt: between two people each time, in a
+group rarely (OyIP §3.2, after six hours without sending). Connect (14) is not shown.
 
 **Seen.** A Yo counts as seen for the whole account once one of its devices shows it (the list in front, or on Android a
 notification's Yo Back or Mark as read): the others drop its notification and badge (OyIP §3.2 Sync Read). Senders
@@ -200,6 +203,18 @@ learn nothing of it.
 | 6 Receipt, 8 Group, 10 ProfileKey | Adopted. |
 | 11 Probe, 12 ProbeReply | Adopted; the apps' round-trip check in Settings probes the service `PING` (§3.5). |
 | 13 Sync | Adopted: Read (Seen, above) and StorageChanged. |
+
+- **Not delivered.** A Yo to a contact that waited until its end (OyIP §3.3, `Event::NotSent`) turns the contact's bar
+  to "Not Delivered", without push, sound or banner and always in the same words: the app names no reason and hints at
+  none. A tap asks and sends nothing by itself: "Send as Request" (signed, so the hub sees who sends), "Try Again"
+  (sealed, it waits again) or "Cancel" (the line stays). Plain Yos go again as one, photos and videos each. The line
+  goes with the choice, with a later Yo the hub took, and with the contact removed or blocked. The phone keeps for it
+  only what the Yos carried, sealed: of a photo or video the reference and key of the hub's file, 20 a contact, 28 days.
+- **When a wait ends.** For a friend's new key after 24 h, for a group's endorsement after 3 days (OyIP §3.3, §3.4). For
+  a limit, a full inbox or a sender certificate only after 30 days (OyIP §4.1). Known limit: that is past the 28 days
+  the phone keeps for the line, so then the bar does not say "Not Delivered".
+- **In a group** the sender is not told that one member did not get a Yo: the event says so, the apps show nothing yet.
+- What the hub has not taken yet says "Waiting to Send" everywhere (list, watches, widgets, Siri), never "Sent".
 
 ### 3.3 Contacts
 
@@ -220,10 +235,32 @@ keys and blocking are OyIP's (§3.3). In Yo:
 **Configured, extended** ([OyIP §3.4](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#34-groups)). Groups
 are OyIP's (§3.4). In Yo:
 
-- At most 20 accounts (`[apps.yo.limits] group_size = 20`, OyIP's default); the title is 1–32 bytes.
+- At most as many accounts as the hub's `group_size` says (`[apps.yo.limits]`, OyIP's default 20, at most 50); an app
+  asks for it (`/.well-known/yo-hub`) as its sheet to make or grow a group opens. The title is 1–32 bytes.
+- An app from before 1.1 in a group past 20 receives and sends as any member; renaming, removing and leaving fail there
+  ("Something Went Wrong") until it is updated. Invited past 20 by a stranger it sees the request with every member:
+  its yes joins on the device and its Yos arrive, as a contact's or, where a member's app has not answered yet, as a
+  request; the hub keeps it as invited until the update. Its no fails too and the request stays (blocking works).
+- Friends who never answered are strangers to the hub: a new group reaches 20 of them at once, the others about one an
+  hour (OyIP §4.1). The sheet says so before the group is made, and the group's bar says "Waiting to Send" after a Yo
+  or media to it as long as one waits for such a member.
+- Past the hub's limit by address (`429`, many phones on one Wi-Fi) a Yo is kept in the core's saved outbox, also a
+  first one to someone, and goes once, by itself, also after a restart: the bar or the banner says "Waiting to Send",
+  never "Not Sent". From Siri, a widget or the share sheet too: the app sends it when it next runs. Taking the friend
+  off the list drops it; a block pauses it until the unblock. A photo or video waits in the app's line the same way.
+- One tap on an Android widget is one Yo, however often Android stops its work and runs it anew: the tap's number is saved
+  with the Yo in the outbox.
+- A photo or video that could not go for now says "Waiting to Send" and is tried again by itself: without a connection
+  for as long as it takes, and at once when a network comes; past the hub's limit the same. "Not Sent · Tap to Retry" it
+  says only once the hub refused it, or answered eight tries in a row with an error of its own.
+- A Yo the core could not queue without a connection (the first to a friend) is kept by the app and says the same.
+- Yo ended in the middle of sending a photo or video never makes two of it: its blob's id is saved with the message in the
+  outbox.
 - A group Yo is a type 1 with `With` 6, sent pairwise to each member; one blob serves them all. It creates no direct
   chat.
 - A group from a stranger is a request, like a Yo: accepted by joining, declined by leaving.
+- Before leaving, an app tells the others with a picture ("LEO left FAMILY"). With nobody else in the group (asked after
+  a fresh read of the inbox) it leaves at once and the group ends; what waits for a group left or empty is dropped.
 
 ### 3.5 Services
 
@@ -266,13 +303,16 @@ Bridge    other service ──► Oy: /v1/svc/NAME/hook/… ──► executor �
 ### 4.1 Transport
 
 **Configured, extended** ([OyIP §4.1](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#41-transport)).
-Envelopes, padding, signed requests and answers, endpoints and status codes are OyIP's.
+Envelopes, padding, signed requests, endpoints and status codes are OyIP's.
 
 - **OHTTP.** Yo's apps pin, per hub, the ML-KEM-1024 key configs with key ids 3 (in use) and 4 (the spare), from
   oy-client's `ohttp::PINNED`; the development hub has one pin. No X25519 pin; no fallback to direct requests.
+- **Trust roots.** Yo's apps pin four for the live hub (in use, its offline spare, the service seed's, the spare
+  seed's) and three for the development hub (no spare seed), the same ones on every platform. A server certificate
+  counts by the root that signed it: clients check no key id.
 - **`Yo-App`.** Clients MUST name the app as OyIP §4.1 asks, `yo/PLATFORM/BUILD[ VERSION]`: `yo/ios/YYYYMMDDHHMM`,
   `yo/android/YYYYMMDDHHMM` (development builds `yo/android/0YYYYMMDDHHMM`: digits, never taken for a Play build),
-  `yo/cli/YYYYMMDDHHMM` (the CLI: inside every wrapped request, and on signed requests sent directly). The standalone
+  `yo/cli/YYYYMMDDHHMM` (the CLI: inside every wrapped request). The standalone
   watch apps, not released yet, are `yo/watchos/…` and `yo/wearos/…`. Release builds add the version; Android's tags it
   with the install source as build metadata, `+play`, `+fdroid` or `+github`, the store or download the build was made
   for (self-reported, for counts). Platforms `ios`, `android`, `cli` are what `min_build` names. Yo 1.0.3 and before
@@ -285,7 +325,7 @@ Envelopes, padding, signed requests and answers, endpoints and status codes are 
   `Ohttp::with_app`): the hub takes that one first; the outer one, which the TLS proxy may change, is for apps from
   before. From Yo 1.1 the apps name it only inside, as the CLI does, not on the outer request (nor on a ticket
   transfer, which carries the one sealed in its ticket). The apps' direct requests (discovery) still name it; the CLI's
-  only when signed.
+  never.
 - **Round trip** (`Yo-Rtt`). Adopted: reported as OyIP says by oy-client's OHTTP transport.
 - **Relay** (`Oy-Relay`, OyIP §4.1 Relay). Adopted from Yo 1.1 by oy-client's `relay`: the apps send their OHTTP posts
   and ticket transfers to the nearest node's host the hub names (one label under `justyo.app`, its name the operator's
@@ -294,9 +334,13 @@ Envelopes, padding, signed requests and answers, endpoints and status codes are 
   listed request safe twice (a fetch, an acknowledgement, a ticket's download, …); a Yo, a link's bundle or a photo
   upload whose answer was lost is never sent again by it (OyIP §4.1 Relay: nothing lost or taken twice). The hub the app
   talks to stays `hub.justyo.app`: its pins, trust roots, zkgroup parameters and the vault's scope are by that host, and
-  discovery, help and every direct request go only there. The CLI does not follow it.
-- **Support.** Yo's apps also use the support and crash endpoints (`/v1/help/*`), which are not part of OyIP; support
-  messages go inside OHTTP.
+  discovery and every direct request go only there. The CLI does not follow it.
+- **Support.** Yo's apps also use the support and crash endpoints (`/v1/help/*`), which are not part of OyIP: messages to
+  the team and its answers, reports of users, crash and error reports, by a random install id, never the account. All
+  of them go inside OHTTP, on the anonymous line, never direct instead: while OHTTP does not work (no hub reached, a pin
+  or certificate refused) a crash or error report, one about just that included, waits on the phone and goes later. One
+  answered inside with a `4xx` but `426` and `429` is dropped and counted. The hub takes them direct from apps from
+  before.
 - **Outside OHTTP.** OyIP's closed list (OyIP §4.1, "Outside OHTTP") holds for Yo, with what Yo adds below. A new
   path of Yo's outside OHTTP MUST be added here, with who sees what, before it ships.
   - Push: APNs for iOS, FCM for the Play build, UnifiedPush for the floss build when a distributor is installed
@@ -304,7 +348,8 @@ Envelopes, padding, signed requests and answers, endpoints and status codes are 
     the hub (the hub's IP, time, size, `Urgency`, the wake-up encrypted), and its own app on the phone keeps a
     connection to it. The floss build's kept connection without a distributor is not a path of its own: it waits on
     the inbox inside OHTTP.
-  - Media, discovery, attestation, keychain and passkeys, support and crash reports: as OyIP's list says.
+  - Media, discovery, attestation, keychain and passkeys: as OyIP's list says. Support and crash reports on it are
+    only those of apps from before.
   - Services (§3.5): the other side's calls and the browser's steps of connecting (`connect`, the connect page's
     question) go to `api.justyo.app`, which any node's hub answers, direct, through Cloudflare (Cloudflare and the hub
     see the IP, time and the call); the executor's calls to the other side leave from the node (the other side sees the
@@ -333,22 +378,27 @@ hub prekeys and several hubs (the split fetch) are OyIP's.
   carries no content; its text is the server's configuration for Yo: alert "You may have received a Yo", sound `yo.caf`,
   category `yo`, data key `yo`, APNs topic `app.justyo.ios`; the APNs key and FCM service account are the operator's
   files. UnifiedPush (platform 4, OyIP §4.2) is off by default (`unifiedpush`, not set in Yo's section), on at Yo's hub:
-  a hub without it answers its `PUT /v1/push` `400` and the floss build keeps its connection. The floss build's Status ›
-  Push Via shows and chooses the distributor.
+  a hub without it answers its `PUT /v1/push` `400` and the floss build keeps its connection. The hub taking the address is
+  no proof that the distributor wakes Yo, and the hub does not tell the app of a push that failed: the floss build lets
+  its connection go only once a wake came through the current address, and takes it back when a Yo is there a minute
+  without its wake (it looks into the inbox once an hour for that), or the hub refuses the address. One place decides
+  which of the two wakes Yo (`PushWays`), and Status shows what it decided; with neither, since Android lets no
+  connection start from the background, a notification asks to open Yo. Status › Push Via also chooses the distributor.
 
   | Client | Push platform |
   |---|---|
   | iOS, App Store and TestFlight | 1 APNs |
   | iOS, Yo Dev | 2 APNs sandbox |
   | Android, Play build | 3 FCM |
-  | Android, floss build (F-Droid, the GitHub release APK) | 4 UnifiedPush when a distributor is installed and the hub takes it; else 0 none: a kept connection (foreground service) waits on the inbox |
+  | Android, floss build (F-Droid, the GitHub release APK) | 4 UnifiedPush when a distributor is installed and the hub takes it, else 0 none; until a wake came through it, a kept connection (foreground service) waits on the inbox |
   | CLI | 0 none |
 
 ### 4.3 Storage
 
 **Configured, extended** ([OyIP §4.3](https://github.com/chriopter/Oy/blob/main/protocol/SPEC.md#43-storage)). Blobs are
-kept until fetched, at most `blob_days` (14 in Yo's section, §4.4). Storage is OyIP's record with OyIP's fields, and one
-of Yo's (an app's field, OyIP §4.3): `"s": { "<user id>": [{ "n": name, "c": connected, "w": waiting link code,
+kept until fetched, at most `blob_days` (14 in Yo's section, §4.4). Storage is OyIP's record with OyIP's fields, and two
+of Yo's (an app's field, OyIP §4.3): `"b": { "<user id>": [true, ms] }`, the friends that are bots, so a device linked
+later shows them so too (never taken back); and `"s": { "<user id>": [{ "n": name, "c": connected, "w": waiting link code,
 "x": refused, "e": ending code, "s": connected since (ms) }, ms] }`, the services connected (§3.5). Photos and videos are
 blobs as §3.2 says.
 

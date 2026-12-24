@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -27,7 +28,7 @@ import kotlinx.coroutines.withContext
 import uniffi.yo.ReportReason
 import uniffi.yo.YoException
 
-/** A new group (iOS NewGroup): a name, then up to 19 friends. Standard sheet, fields and list items. */
+/** A new group (iOS NewGroup): a name, then friends, as many as the hub's groups take. Standard sheet, fields and list items. */
 @Composable
 fun GroupSheet(model: YoViewModel, state: AppState, onClose: () -> Unit) = YoSystemTheme {
     var name by remember { mutableStateOf("") }
@@ -35,7 +36,16 @@ fun GroupSheet(model: YoViewModel, state: AppState, onClose: () -> Unit) = YoSys
     var members by remember { mutableStateOf(setOf<String>()) }
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
-    val canCreate = name.isNotBlank() && members.isNotEmpty() && !busy
+    var size by remember { mutableIntStateOf(GROUP_SIZE) }
+    LaunchedEffect(Unit) {
+        size = withContext(Dispatchers.IO) { model.repository.knownGroupSize() }
+        size = withContext(Dispatchers.IO) { model.repository.groupSize() }
+    }
+    // Chosen past the limit the hub named meanwhile.
+    val over = groupOver(members.size, size)
+    var waits by remember { mutableStateOf(false) }
+    LaunchedEffect(members) { waits = withContext(Dispatchers.IO) { model.repository.groupWaits(members.toList()) } }
+    val canCreate = name.isNotBlank() && members.isNotEmpty() && over == 0 && !busy
     val friends = state.friends.filter { it.group == null && it.user != null && !it.blocked && !it.gone }
         .filter { it.name.contains(search, ignoreCase = true) }
     val focus = LocalFocusManager.current
@@ -77,13 +87,16 @@ fun GroupSheet(model: YoViewModel, state: AppState, onClose: () -> Unit) = YoSys
                 shape = CircleShape, colors = field,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }))
             if (failed) Text(stringResource(R.string.group_create_failure), Modifier.padding(start = 16.dp, bottom = 12.dp), color = MaterialTheme.colorScheme.error)
-            Section(stringResource(R.string.group_member_limit, members.size + 1), stringResource(R.string.group_member_footer),
+            Section(stringResource(R.string.group_member_limit, members.size + 1, size), listOfNotNull(
+                listOfNotNull(pluralStringResource(R.plurals.group_member_footer, size - 1, size - 1),
+                    stringResource(R.string.group_too_many, over).takeIf { over > 0 }).joinToString(" "),
+                stringResource(R.string.group_waits).takeIf { waits }).joinToString("\n\n"),
                 Setting(state.username.orEmpty(), leading = { SettingsAvatar(state.username.orEmpty(), 40) }, checked = true, checkbox = true, enabled = false),
                 *friends.map { friend ->
                     val user = checkNotNull(friend.user)
                     val selected = user in members
                     Setting(friend.name, leading = { SettingsAvatar(friend.name, 40) }, checked = selected, checkbox = true,
-                        enabled = !busy && (selected || members.size < 19),
+                        enabled = !busy && (selected || members.size < size - 1),
                         onChecked = { on -> focus.clearFocus(); members = if (on) members + user else members - user })
                 }.toTypedArray(),
             )
@@ -91,14 +104,21 @@ fun GroupSheet(model: YoViewModel, state: AppState, onClose: () -> Unit) = YoSys
     }
 }
 
+/** The most members of a group until the hub answers, and where it names none (Oy spec 3.4). */
+const val GROUP_SIZE = 20
+
+/** How many of [chosen] others are too many for a group of [size] with this account in it. */
+internal fun groupOver(chosen: Int, size: Int) = (chosen + 1 - size).coerceAtLeast(0)
+
 private enum class FriendAction { BLOCK, RENAME, LEAVE }
 
 /**
  * A long press on a bar, as iOS's menu: what waits to be sent and the last Yo (greyed), then a friend's Block, Report
- * (Spam, Abuse, Something Else) and Remove; a group's Members, Rename and Leave. A report asks to block too.
- * [leaving]: a group's swipe, straight to the menu's own Leave question without the sheet.
+ * (Spam, Abuse, Something Else) and Remove; a group's Members, Rename and Leave (Delete Group with nobody else in it). A report asks to block too.
+ * [leaving]: a group's swipe, straight to the menu's own Leave question without the sheet. [onRemove]: the list asks
+ * ([RemoveFriendDialog]).
  */
-@Composable fun FriendMenu(model: YoViewModel, friend: Friend, leaving: Boolean = false, onClose: () -> Unit) = YoSystemTheme {
+@Composable fun FriendMenu(model: YoViewModel, friend: Friend, leaving: Boolean = false, onRemove: () -> Unit = {}, onClose: () -> Unit) = YoSystemTheme {
     val s by model.repository.state.collectAsStateWithLifecycle()
     val repo = model.repository
     val res = LocalResources.current
@@ -146,12 +166,13 @@ private enum class FriendAction { BLOCK, RENAME, LEAVE }
                     }.toTypedArray(),
                 )
                 Section(null, null,
-                    Setting(stringResource(R.string.ui_remove), Icons.Default.Delete, danger = true, onClick = { repo.requestRemove(friend); onClose() }))
+                    Setting(stringResource(R.string.ui_remove), Icons.Default.Delete, danger = true, onClick = { onClose(); onRemove() }))
             } else {
                 Section(null, null,
                     Setting(stringResource(R.string.ui_members), Icons.Default.Groups, onClick = { members = true }),
                     Setting(stringResource(R.string.ui_rename), Icons.Default.Edit, onClick = { rename = friend.name; action = FriendAction.RENAME }),
-                    Setting(res.getString(R.string.leave_group, friend.name), Icons.AutoMirrored.Filled.ExitToApp, danger = true, onClick = { action = FriendAction.LEAVE }),
+                    Setting(if (friend.alone) stringResource(R.string.delete_group) else res.getString(R.string.leave_group, friend.name),
+                        if (friend.alone) Icons.Default.Delete else Icons.AutoMirrored.Filled.ExitToApp, danger = true, onClick = { action = FriendAction.LEAVE }),
                 )
             }
             Spacer(Modifier.height(16.dp))
@@ -165,12 +186,12 @@ private enum class FriendAction { BLOCK, RENAME, LEAVE }
         val title = when (pending) {
             FriendAction.BLOCK -> if (reported) stringResource(R.string.thanks_for_reporting) else res.getString(R.string.block_name, friend.name)
             FriendAction.RENAME -> res.getString(R.string.rename_name, friend.name)
-            FriendAction.LEAVE -> res.getString(R.string.leave_name, friend.name)
+            FriendAction.LEAVE -> res.getString(if (friend.alone) R.string.delete_name else R.string.leave_name, friend.name)
         }
         val confirm = when (pending) {
             FriendAction.BLOCK -> res.getString(R.string.block_action_name, friend.name)
             FriendAction.RENAME -> stringResource(R.string.ui_rename)
-            FriendAction.LEAVE -> stringResource(R.string.leave_action)
+            FriendAction.LEAVE -> stringResource(if (friend.alone) R.string.delete_action else R.string.leave_action)
         }
         val dismissAll = { action = null; if (reported || leaving) onClose() }
         AlertDialog(
@@ -180,7 +201,8 @@ private enum class FriendAction { BLOCK, RENAME, LEAVE }
                 if (pending == FriendAction.RENAME) OutlinedTextField(rename, { rename = utf8Limit(it, 32) }, singleLine = true,
                     label = { Text(stringResource(R.string.ui_group_name)) })
                 else Text(when (pending) {
-                    FriendAction.LEAVE -> stringResource(R.string.ui_you_won_t_get_its_yos_any_more_a_member_can_add_you_again)
+                    FriendAction.LEAVE -> stringResource(
+                        if (friend.alone) R.string.group_alone_delete else R.string.ui_you_won_t_get_its_yos_any_more_a_member_can_add_you_again)
                     else -> if (reported) res.getString(R.string.block_too, friend.name) else stringResource(R.string.ui_you_won_t_get_their_yos_unblock_them_in_your_profile)
                 })
             },
@@ -192,7 +214,7 @@ private enum class FriendAction { BLOCK, RENAME, LEAVE }
                             when (pending) {
                                 FriendAction.BLOCK -> block(friend, true)
                                 FriendAction.RENAME -> groupChange(friend, rename = rename)
-                                FriendAction.LEAVE -> groupChange(friend, leave = true)
+                                FriendAction.LEAVE -> leaveGroup(friend)
                             }
                             action = null; onClose()
                         } finally { busy = false }
@@ -205,8 +227,17 @@ private enum class FriendAction { BLOCK, RENAME, LEAVE }
     }
 }
 
+/** "Remove NAME?", before a friend goes off the list: from the swipe, the menu and TalkBack's action alike. */
+@Composable internal fun RemoveFriendDialog(friend: Friend, onCancel: () -> Unit, onRemove: () -> Unit) = YoSystemTheme {
+    AlertDialog(onDismissRequest = onCancel,
+        title = { Text(stringResource(R.string.md_remove_title, friend.title)) },
+        confirmButton = { TextButton(onClick = onRemove) {
+            Text(stringResource(R.string.settings_remove), color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = onCancel) { Text(stringResource(R.string.settings_cancel)) } })
+}
+
 /** A group's members, as iOS's sheet: this account ticked, each member removable (asked first), friends not in it to
- *  add (up to 20 in all), a search, Done. */
+ *  add (up to the hub's limit), a search, Done. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable private fun GroupMembersSheet(model: YoViewModel, group: Friend, onClose: () -> Unit) {
     val s by model.repository.state.collectAsStateWithLifecycle()
@@ -217,6 +248,11 @@ private enum class FriendAction { BLOCK, RENAME, LEAVE }
     var failed by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
     var removing by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var size by remember { mutableIntStateOf(GROUP_SIZE) }
+    LaunchedEffect(Unit) {
+        size = withContext(Dispatchers.IO) { repo.knownGroupSize() }
+        size = withContext(Dispatchers.IO) { repo.groupSize() }
+    }
     LaunchedEffect(group.group) { members = withContext(Dispatchers.IO) { repo.groupMembers(group) } }
     val me = repo.widgetAccount()
     fun nameOf(user: String) = s.friends.firstOrNull { it.user == user && it.group == null }?.name
@@ -255,10 +291,10 @@ private enum class FriendAction { BLOCK, RENAME, LEAVE }
                     val selected = user in current
                     val name = nameOf(user)
                     return Setting(name, leading = { SettingsAvatar(name, 40) }, checked = selected, checkbox = true,
-                        enabled = !busy && (selected || current.size < 20),
+                        enabled = !busy && (selected || current.size < size),
                         onChecked = { on -> if (on) change(add = listOf(user)) else removing = user to name })
                 }
-                Section(res.getString(R.string.ui_members) + " · " + res.getString(R.string.member_count, current.size), null,
+                Section(res.getString(R.string.ui_members) + " · " + res.getString(R.string.member_count, current.size, maxOf(size, current.size)), null,
                     me?.let { Setting(s.username.orEmpty(), leading = { SettingsAvatar(s.username.orEmpty(), 40) }, checked = true, checkbox = true, enabled = false) },
                     *choices.filter { it in current }.map(::row).toTypedArray())
                 val others = choices.filter { it !in current }

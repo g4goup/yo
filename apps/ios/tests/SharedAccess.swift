@@ -63,6 +63,94 @@ precondition(recovered.requestTimeout(70) > SharedAccess.requestBudget - 1)
 precondition(recovered.requestTimeout(2) == 2)
 recovered.finish()
 
+// A turn held long tells which requests it made and how many of each, the most first: the step that made them.
+let busy = SharedAccess.take(url)!
+for place in ["GET v1/keys", "POST v1/inbox", "POST v1/inbox", "PUT v1/groups", "POST v1/inbox", "GET v1/keys"] {
+  busy.note("HubTransport.request " + place, seconds: 0.1)
+}
+precondition(busy.made == "3 POST v1/inbox, 2 GET v1/keys, 1 PUT v1/groups", busy.made)
+busy.finish()
+
+// It tells the step it was longest at and whether it worked or waited. While it is held the lock's file names both, for
+// one that waits in vain; given back, the file is empty.
+let long = SharedAccess.take(url)!
+long.doing("lib.rs:1 waits for lib.rs:2")
+usleep(1_100_000)
+long.doing("lib.rs:1")
+func mark() -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "?" }
+precondition(mark().hasSuffix(" lib.rs:1"), mark())
+precondition(long.story.hasSuffix(", 1 s at lib.rs:1 waits for lib.rs:2") && long.story.hasPrefix("cpu 0.0 s"), long.story)
+let other = SharedAccess.Lifetime()
+let waited = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+  other.run { precondition(SharedAccess.take(url, within: 0.05) == nil) }
+  waited.signal()
+}
+waited.wait()
+precondition(SharedAccess.keptBy?.hasPrefix("kept by check for ") == true && SharedAccess.keptBy!.hasSuffix(" s, at lib.rs:1"),
+  SharedAccess.keptBy ?? "nobody")
+long.finish()
+precondition(mark().isEmpty, mark())
+// Taken back: empty as well, and a step told later writes nothing into the next one's.
+let taken = SharedAccess.take(url)!
+taken.doing("lib.rs:3")
+background.expire()
+taken.doing("lib.rs:4")
+precondition(mark().isEmpty, mark())
+taken.finish()
+// A process killed in its turn: the next one says so, once.
+try "YoNotify 5 lib.rs:7".write(to: url, atomically: false, encoding: .utf8)
+// Found days later: it ended when its file was written last, not now.
+let died = Int(Date.now.timeIntervalSince1970) - 5 * 86_400
+try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(died))], ofItemAtPath: url.path)
+let after = SharedAccess.take(url)!
+precondition(after.endedInTurn == "YoNotify at lib.rs:7", after.endedInTurn ?? "nothing")
+precondition(after.endedAt == died, "\(after.endedAt ?? 0)")
+after.finish()
+let again = SharedAccess.take(url)!
+precondition(again.endedInTurn == nil)
+again.finish()
+
+// Why iOS ended Yo: faults alone. An ordinary end, or one with a crash report of its own, makes no report at all: any
+// report counts against the phone in Error-free, an expected one too.
+precondition(AppExits.told(["normal": 9, "memory pressure": 4, "abnormal": 1, "watchdog": 0], front: false).isEmpty)
+precondition(AppExits.told(["normal": 9, "watchdog": 1, "locked file": 2], front: false) == [
+  .init(place: "in the background", code: "locked file", count: 2), .init(place: "in the background", code: "watchdog", count: 1),
+])
+// An end in a turn is told with the one fault it surely belongs to: the app's, in that payload's time, no other end there.
+func day(_ number: Double) -> Date { Date(timeIntervalSince1970: number * 86_400) }
+func note(_ who: String, _ at: Double) -> String { SharedAccess.endedNote(who, at: Int(at * 86_400)) }
+func traced(_ notes: [String], _ counts: [String: Int]) -> String {
+  AppExits.detail(notes, of: "Yo", told: AppExits.told(counts, front: false), all: counts.values.reduce(0, +), from: day(100), to: day(101))
+}
+let ended = note("Yo at lib.rs:7", 100.5)
+precondition(traced([ended], ["watchdog": 1]) == "ended in its turn: Yo at lib.rs:7")
+precondition(traced([ended], ["locked file": 1]) == "ended in its turn: Yo at lib.rs:7")
+precondition(traced([ended], ["locked file": 1, "memory pressure": 3]).isEmpty, "perhaps another lock's, the note another end's")
+precondition(traced([ended, note("YoNotify at lib.rs:9", 100.6), note("Yo at lib.rs:9", 102)], ["watchdog": 1]).hasSuffix("lib.rs:7"))
+precondition(traced([note("Yo at lib.rs:7", 99.5)], ["watchdog": 1]).isEmpty, "before the payload's time")
+precondition(traced([note("Yo at lib.rs:7", 101.5)], ["watchdog": 1]).isEmpty, "after the payload's time")
+precondition(traced([note("YoNotify at lib.rs:7", 100.5)], ["watchdog": 1]).isEmpty, "an extension's")
+precondition(traced([ended, note("Yo at lib.rs:9", 100.6)], ["watchdog": 1]).isEmpty, "two ends in a turn")
+precondition(traced([ended], ["watchdog": 1, "normal": 1]).isEmpty, "perhaps closed by the person")
+precondition(traced([ended], ["locked file": 2]).isEmpty && traced([ended], ["locked file": 1, "watchdog": 1]).isEmpty, "two faults")
+precondition(AppExits.left([ended, note("Yo at lib.rs:9", 102)], after: day(101)) == [note("Yo at lib.rs:9", 102)], "told once")
+
+// A sign-in makes many requests in a row in one turn, and no other process waits for it: a slow hub gets longer. Once
+// Yo leaves the front (or its background time ends) the lock is free at once all the same, whatever budget is left:
+// never a lock held into the suspension (0xdead10cc). The next turn has the short budget again.
+let signingIn = SharedAccess.take(url)!
+signingIn.budget = SharedAccess.signInBudget
+precondition(signingIn.requestTimeout(70) > 50 && signingIn.requestTimeout(70) <= 60)
+precondition(signingIn.requestTimeout(15) == 15)
+background.expire()
+precondition(isFree(), "left the front: free at once")
+precondition(!signingIn.holds && (try? signingIn.perform { 1 }) == nil)
+signingIn.finish()
+let afterwards = SharedAccess.take(url)!
+precondition(afterwards.requestTimeout(70) <= SharedAccess.requestBudget)
+afterwards.finish()
+
 // Expiry waits for an atomic disk operation, but never waits for the rest of the core's turn.
 let disk = SharedAccess.take(url)!
 let entered = DispatchSemaphore(value: 0)

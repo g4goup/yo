@@ -16,6 +16,11 @@ struct StandaloneFriend: Identifiable, Equatable, Sendable {
   let user: String
   let name: String
   let color: Int?
+  /// A service: "/" before its name, as on the phones.
+  var bot = false
+  var title: String { listBarTitle(name: name, group: false, bot: bot) }
+  /// No name known here: asked of the hub (`askNames`).
+  static let unnamed = productText(text: .yoUser, lang: .english)
   var id: String { user }
 }
 
@@ -54,6 +59,7 @@ final class StandaloneSession {
   @ObservationIgnored private var sendTasks: [String: Task<Void, Never>] = [:]
   @ObservationIgnored private var statusTasks: [String: Task<Void, Never>] = [:]
   @ObservationIgnored private var pendingBundle: YoLinked?
+  @ObservationIgnored private var askedNames: Set<String> = []
 
   private struct Absorbed: Sendable {
     let friends: [StandaloneFriend]
@@ -112,8 +118,7 @@ final class StandaloneSession {
         guard let key = try StandaloneKey.load(), StandaloneState.exists else { return nil }
         let db = try StandaloneState.open(key: key)
         // A registration saved but not answered (a lost answer, the app killed) resumes in openDb.
-        guard try db.hasState() else { return nil }
-        let opened = try YoClient.openDb(transport: transport, db: db, stateKey: key, guest: false, lock: nil)
+        guard let opened = try Self.reopened(db, key: key, transport: transport) else { return nil }
         try hub.pin(opened)
         return opened
       }
@@ -135,9 +140,35 @@ final class StandaloneSession {
         StandaloneKey.delete()
       }
       startLink()
+    } catch YoError.DeviceLimit(let devices) {
+      full(devices.count)
     } catch {
       screen = .error(Self.errorText(error))
     }
+  }
+
+  /// The saved state's client; nil when there is none, also when a registration waiting there never reached the hub
+  /// (the core lets it go: `openDb`).
+  nonisolated private static func reopened(
+    _ db: StateDb, key: Data, transport: StandaloneTransport
+  ) throws -> YoClient? {
+    guard try db.hasState() else { return nil }
+    do { return try YoClient.openDb(transport: transport, db: db, stateKey: key, guest: false, lock: nil) }
+    catch YoError.State where (try? db.hasState()) == false { return nil }
+  }
+
+  /// The account is full, and the watch lets none be chosen to go: its code may be good no longer once a place is
+  /// free, so Try Again shows a new one.
+  private func full(_ devices: Int) {
+    pendingBundle = nil
+    screen = .link(.error(message: Self.limitText(devices), retryRegister: false))
+  }
+
+  /// Fewer than 16 listed: the hub gives the place of a removed one again only after ten minutes (as the phones say).
+  private static func limitText(_ devices: Int) -> String {
+    devices < 16
+      ? "The place of a device you removed is free after 10 minutes. Try again then."
+      : "Your account has 16 devices. Remove one on your iPhone, then try again."
   }
 
   /// The iPhone's keychain door (Oy spec 2.6), when iCloud Keychain brought exactly one for this hub: the watch comes
@@ -197,6 +228,14 @@ final class StandaloneSession {
     if let initial { apply(initial) }
     screen = .friends
     startSyncIfReady()
+    // Not in the vault, or not yet: linked with the answer lost, or the account got one since. One request a start, once
+    // the friends are shown; the key is there after one of the account's devices let this one in.
+    let joined: Absorbed? = try? await StandaloneCore.run {
+      guard !opened.hasVault() else { return nil }
+      do { try opened.vaultSync() } catch { doorLog.warning("vault sync: \(String(describing: error), privacy: .public)") }
+      return opened.hasVault() ? Absorbed(friends: try Self.loadFriends(opened), receivedFrom: nil) : nil
+    }
+    if let joined, client === opened { apply(joined) }
   }
 
   func startLink() {
@@ -274,10 +313,9 @@ final class StandaloneSession {
         let key = try StandaloneKey.loadOrCreate()
         let db = try StandaloneState.open(key: key)
         let client: YoClient
-        if try db.hasState() {
-          // A retry after a registration that was saved but not answered resumes it: v2's admit token is good once.
-          client = try YoClient.openDb(transport: transport, db: db, stateKey: key, guest: false, lock: nil)
-        } else if linked.vault != nil {
+        // A retry after a registration that was saved but not answered goes on with it (the core): v2's admit token is
+        // good once, and the vault key comes only to a device that offered its mailbox.
+        if linked.vault != nil {
           // Link v2 into an account with a vault: no keychain door on the watch. The watch holds the vault key like
           // any linked device, so its state has the vault's contents, the recovery key among them: a watch that may
           // not have them needs another kind of device (owner decision, #31).
@@ -300,6 +338,8 @@ final class StandaloneSession {
       await attach(registered)
     } catch is CancellationError {
       return
+    } catch YoError.DeviceLimit(let devices) {
+      full(devices.count)
     } catch {
       screen = .link(.error(message: Self.errorText(error), retryRegister: true))
     }
@@ -314,22 +354,25 @@ final class StandaloneSession {
       await previous?.value
       guard client === c else { return }
       do {
-        let absorbed: Absorbed? = try await StandaloneCore.run {
+        let (absorbed, waits): (Absorbed?, ProductWait?) = try await StandaloneCore.run {
           let events = try c.send(target: sendTarget(to: user), kind: .yo)
-          guard !events.isEmpty else { return nil }
-          return try? Self.absorbOnWorker(c, events: events)
+          let waits = c.sendWaits(target: sendTarget(to: user))
+          return (events.isEmpty ? nil : try? Self.absorbOnWorker(c, events: events), waits)
         }
         guard client === c else { return }
         if let absorbed { apply(absorbed) }
-        WKInterfaceDevice.current().play(.success)
-        flashStatus(for: user, text: "Sent Yo!")
+        // Not at the hub yet: said so, as on the iPhone.
+        WKInterfaceDevice.current().play(waits == nil ? .success : .notification)
+        flashStatus(for: user, text: waits.map { productText(text: $0.short, lang: .english) } ?? "Sent Yo!")
       } catch is CancellationError {
         return
       } catch YoError.Replaced {
         await handleReplaced(c)
       } catch {
-        WKInterfaceDevice.current().play(.failure)
-        flashStatus(for: user, text: "Not Sent")
+        // It waits for their new key or their update: said so, as on the iPhone.
+        let wait = (error as? YoError).flatMap { productWaitOf(error: $0) }
+        WKInterfaceDevice.current().play(wait == nil ? .failure : .notification)
+        flashStatus(for: user, text: wait.map { productText(text: $0.short, lang: .english) } ?? "Not Sent")
       }
     }
   }
@@ -394,9 +437,32 @@ final class StandaloneSession {
     if friends != absorbed.friends {
       friends = absorbed.friends
     }
+    askNames()
     if let from = absorbed.receivedFrom {
       lastYoFrom = from
       WKInterfaceDevice.current().play(.notification)
+    }
+  }
+
+  /// Kept without a name by a device of before, and nothing here knows it: the hub is asked, once a start (as the
+  /// phones), and the name kept for every device.
+  private func askNames() {
+    guard let c = client else { return }
+    let due = friends.filter { $0.name == StandaloneFriend.unnamed && askedNames.insert($0.user).inserted }
+    guard !due.isEmpty else { return }
+    Task {
+      let named: [StandaloneFriend]? = try? await StandaloneCore.run {
+        var found = false
+        for friend in due {
+          guard let name = Self.nonBlank((try? c.whois(name: friend.user))?.username) else { continue }
+          try c.setFriend(user: friend.user, name: name, color: friend.color.map { UInt8(clamping: $0) })
+          found = true
+        }
+        guard found else { return nil }
+        try? c.writeStorage()
+        return try Self.loadFriends(c)
+      }
+      if let named, client === c { apply(Absorbed(friends: named, receivedFrom: nil)) }
     }
   }
 
@@ -469,7 +535,7 @@ final class StandaloneSession {
         ?? nonBlank(byUser[sender]?.name)
         ?? nonBlank(contact?.name)
         ?? nonBlank(contact?.handles.first)
-        ?? String(sender.prefix(8))
+        ?? StandaloneFriend.unnamed
     }
     client.acknowledge(events: events)
     // Photos and videos: this watch never shows them, so its fetch of each is done at once at the hub, else every one
@@ -524,13 +590,14 @@ final class StandaloneSession {
       let name = nonBlank(kept?.name)
         ?? nonBlank(contact.name)
         ?? nonBlank(contact.handles.first)
-        ?? String(contact.user.prefix(8))
-      result[contact.user] = StandaloneFriend(user: contact.user, name: name, color: kept?.color.map(Int.init))
+        ?? StandaloneFriend.unnamed
+      result[contact.user] = StandaloneFriend(
+        user: contact.user, name: name, color: kept?.color.map(Int.init), bot: contact.bot)
     }
     for kept in stored.values {
       if kept.blocked || result[kept.user] != nil { continue }
-      let name = nonBlank(kept.name) ?? String(kept.user.prefix(8))
-      result[kept.user] = StandaloneFriend(user: kept.user, name: name, color: kept.color.map(Int.init))
+      let name = nonBlank(kept.name) ?? StandaloneFriend.unnamed
+      result[kept.user] = StandaloneFriend(user: kept.user, name: name, color: kept.color.map(Int.init), bot: kept.bot)
     }
     return result.values.sorted {
       ($0.name.lowercased(), $0.user) < ($1.name.lowercased(), $1.user)
@@ -545,9 +612,12 @@ final class StandaloneSession {
   private static func errorText(_ error: Error) -> String {
     switch error {
     case YoError.Network: "Can't reach Yo"
+    case YoError.Refused(429): productText(text: .tooManyTries, lang: .english)
+    case YoError.Refused(let status) where status >= 500: "Can't reach Yo"
     case YoError.Refused(let status): "Refused (\(status))"
     case YoError.Clock: "Check Watch Date & Time"
     case YoError.State: "Account unavailable"
+    case YoError.DeviceLimit(let devices): limitText(devices.count)
     default:
       error.localizedDescription.isEmpty ? "Something went wrong" : error.localizedDescription
     }

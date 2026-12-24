@@ -22,9 +22,11 @@ final class SharedAccess: @unchecked Sendable {
   }
   /// `expected`: counted, marked so the admin page leaves it out (iOS took the time back, not a fault of the turn).
   private static func log(_ reason: String, _ code: Int32, report: Bool = true, expected: Bool = false,
-    file: String = #fileID, line: Int = #line, place: String = #function) {
+    file: String = #fileID, line: Int = #line, place: String = #function, details: String? = nil) {
     #if os(iOS)
-    if expected {
+    if let details, report, !expected {
+      CountedErrors.record(domain: "SharedAccess", place: "\(file):\(line) \(place)", code: String(code), details: details)
+    } else if expected {
       CountedErrors.record(domain: "SharedAccess", place: "\(file):\(line) \(place)", code: String(code), expected: true)
     } else if report {
       Diagnostics.record(NSError(domain: "SharedAccess", code: Int(code)), place: place, file: file, line: line)
@@ -41,6 +43,11 @@ final class SharedAccess: @unchecked Sendable {
   private static var lifetime: Lifetime? { Thread.current.threadDictionary[lifetimeKey] as? Lifetime }
   /// Within a request's lifetime (an extension's, an App Intent's): the request keeps the process up until its end.
   static var inRequest: Bool { lifetime != nil }
+  /// That request's time is over: its turns are taken back, and it gets no more.
+  static var requestEnded: Bool { lifetime?.ended ?? false }
+  static func isUnavailable(_ error: YoError) -> Bool {
+    if case .Network(let message) = error { message == unavailableMessage } else { false }
+  }
 
   /// Each extension request has its own lifetime: the system may reuse the process for another request.
   final class Lifetime: @unchecked Sendable {
@@ -59,6 +66,8 @@ final class SharedAccess: @unchecked Sendable {
     fileprivate func remove(_ turn: SharedAccess) {
       gate.withLock { turns.removeAll { $0 === turn } }
     }
+
+    var ended: Bool { gate.withLock { stopped } }
 
     func stop() {
       let active = gate.withLock {
@@ -80,6 +89,12 @@ final class SharedAccess: @unchecked Sendable {
   /// change) waited out its full timeout (70 s in the app) under the turn, and the other process gave up (SharedAccess
   /// 35, the push shown unread, YoSend "open busy"). Cut off, it fails as the network's and goes in a later turn.
   static let requestBudget: TimeInterval = 6
+  /// A sign-in's: about ten requests in a row in one turn, then three for its keychain door, which on a slow hub ran out
+  /// of `requestBudget`. The account is not set up yet, so no other process waits for these turns. Leaving the front
+  /// takes them back as any other (`revoke`).
+  static let signInBudget: TimeInterval = 60
+  /// Set by the turn's own thread before its first request.
+  var budget = requestBudget
   /// How long a process coming for the lock lets another one already waiting go first (it then waits as well).
   static let yieldMost: TimeInterval = 1
   /// A turn held longer than this is counted with what it did, to find what keeps the other process waiting.
@@ -98,22 +113,104 @@ final class SharedAccess: @unchecked Sendable {
   private var acquired = false
   private var requests = 0
   private var slowest: (place: String, seconds: Double) = ("", 0)
+  private var places: [String: Int] = [:]
+  /// The core's step under way and since when; the longest so far.
+  private var step: (name: String, since: Double)?
+  private var longest: (name: String, seconds: Double) = ("", 0)
+  /// The lock file names this turn (`doing`).
+  private var marked = false
+  private var cpuBegan = SharedAccess.cpu()
+  private let thread = Thread.current
+
+  /// This thread's time at work: a turn held long with hardly any waited (for a lock, the disk) or was suspended.
+  private static func cpu() -> Double {
+    var time = timespec()
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
+    return Double(time.tv_sec) + Double(time.tv_nsec) / 1e9
+  }
+
+  /// The core's step in this turn from now on (`StateLock.doing`: places in the code only). It stands in the lock's
+  /// file with the process's name while the turn is held: one that waits in vain names who kept it, and the next to
+  /// take the lock sees what a process was at that ended in its turn.
+  func doing(_ name: String) {
+    gate.withLock {
+      guard !revoked else { return }
+      let now = ProcessInfo.processInfo.systemUptime
+      endStep(now)
+      (step, marked) = ((name, now), true)
+      let mark = "\(ProcessInfo.processInfo.processName) \(Int(began)) \(name)"
+      ftruncate(fd, 0)
+      _ = mark.withCString { pwrite(fd, $0, strlen($0), 0) }
+    }
+  }
+
+  private func endStep(_ now: Double) {
+    if let step, now - step.since > longest.seconds { longest = (step.name, now - step.since) }
+    step = nil
+  }
+
+  /// Who holds the lock of `fd`, or ended while holding it: the process, for how long, and at which step.
+  private static func holder(_ fd: Int32) -> (process: String, seconds: Int, step: String)? {
+    var bytes = [UInt8](repeating: 0, count: 200)
+    let count = pread(fd, &bytes, bytes.count, 0)
+    guard count > 0 else { return nil }
+    let parts = String(decoding: bytes.prefix(count), as: UTF8.self).split(separator: " ", maxSplits: 2).map(String.init)
+    guard parts.count == 3, let began = Int(parts[1]) else { return nil }
+    return (parts[0], max(0, Int(ProcessInfo.processInfo.systemUptime) - began), parts[2])
+  }
+  /// Where the processes that ended in their turn are kept, app and extensions alike, until MetricKit told of that
+  /// time. No fault by itself (the person may have closed Yo just then), so no report of its own: `AppExits` tells it
+  /// with a fault.
+  static let endedKey = "exit.inTurn"
+  static func endedNote(_ who: String, at: Int) -> String { "\(at) \(who)" }
+
+  /// When the file of `fd` was written last: the last step of the turn it names (seconds since 1970).
+  private static func written(_ fd: Int32) -> Int? {
+    var file = stat()
+    guard fstat(fd, &file) == 0 else { return nil }
+    #if canImport(Darwin)
+    return Int(file.st_mtimespec.tv_sec)
+    #else
+    return Int(file.st_mtim.tv_sec)
+    #endif
+  }
+  /// The last process that ended in its turn and its step, as this one found it; what a waiter that gave up was told.
+  private(set) var endedInTurn: String?
+  private(set) var endedAt: Int?
+  nonisolated(unsafe) private(set) static var keptBy: String?
+
+  /// What the turn was at, for the report of one held long.
+  var story: String {
+    let now = ProcessInfo.processInfo.systemUptime
+    let (longest, cpu) = gate.withLock {
+      endStep(now)
+      return (self.longest, Thread.current === thread ? String(format: "%.1f", Self.cpu() - cpuBegan) : "-")
+    }
+    return "cpu \(cpu) s, front \(Self.foreground.map { $0() ? "yes" : "no" } ?? "-")"
+      + (longest.name.isEmpty ? "" : ", \(Int(longest.seconds)) s at \(longest.name)")
+  }
 
   /// A request this turn made and how long it took, for `finish`'s count of a turn held long.
   func note(_ place: String, seconds: Double) {
     gate.withLock {
       requests += 1
+      places[place, default: 0] += 1
       if seconds > slowest.seconds { slowest = (place, seconds) }
     }
+  }
+  /// The requests this turn made, by route (never an id), the most first: which of the core's steps it was.
+  var made: String {
+    gate.withLock { places }.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.prefix(6)
+      .map { "\($0.value) " + $0.key.replacingOccurrences(of: "HubTransport.request ", with: "") }.joined(separator: ", ")
   }
   var expired: Bool { gate.withLock { revoked } }
   /// Still this process's turn: not taken back, its lock generation current.
   var holds: Bool { gate.withLock { !revoked && valid() } }
 
-  /// The timeout for a request started in this turn: what is left of `requestBudget`, at least a second, at most
+  /// The timeout for a request started in this turn: what is left of its `budget`, at least a second, at most
   /// `wanted`.
   func requestTimeout(_ wanted: TimeInterval) -> TimeInterval {
-    let left = gate.withLock { began } + Self.requestBudget - ProcessInfo.processInfo.systemUptime
+    let left = gate.withLock { began } + budget - ProcessInfo.processInfo.systemUptime
     return min(wanted, max(1, left))
   }
 
@@ -187,6 +284,23 @@ final class SharedAccess: @unchecked Sendable {
         _ = contentionGate.withLock { blockedSince.removeValue(forKey: url.path) }
         guard valid() else { log("lock generation retired", ECANCELED); turn.finish(); return nil }
         turn.gate.withLock { (turn.began, turn.acquired) = (ProcessInfo.processInfo.systemUptime, true) }
+        turn.cpuBegan = cpu()
+        // Ended by iOS or the person in the middle of its turn: nothing half written, only noted (`AppExits`).
+        let left = turn.gate.withLock { () -> (process: String, seconds: Int, step: String)? in
+          guard !turn.revoked, let left = holder(fd) else { return nil }
+          turn.endedAt = written(fd)  // before it is emptied: found perhaps days later
+          ftruncate(fd, 0)
+          return left
+        }
+        if let left {
+          turn.endedInTurn = "\(left.process) at \(left.step)"
+          #if os(iOS)
+          if let at = turn.endedAt, let kept = UserDefaults(suiteName: ShareBridge.group) {
+            let notes = (kept.stringArray(forKey: endedKey) ?? []) + [endedNote("\(left.process) at \(left.step)", at: at)]
+            kept.set(Array(notes.suffix(20)), forKey: endedKey)
+          }
+          #endif
+        }
         break
       }
       if code == EWOULDBLOCK, !announced, waiting >= 0 {
@@ -212,8 +326,11 @@ final class SharedAccess: @unchecked Sendable {
         // Taken back while waiting (ECANCELED): the background time ended, or the extension's request did. A single
         // try (`within` 0: the media journals' locks) finds another process at work: it goes later, nothing to report.
         // Which lock, without its generation: the account state's turn is not a media journal's.
+        let kept = code == EWOULDBLOCK && seconds > 0
+          ? holder(fd).map { "kept by \($0.process) for \($0.seconds) s, at \($0.step)" } : nil
+        contentionGate.withLock { keptBy = kept }
         log("lock acquisition failed or timed out", code, report: seconds > 0, expected: code == ECANCELED,
-          place: "take \(turn.kind)")
+          place: "take \(turn.kind)", details: kept)
         turn.finish()
         return nil
       }
@@ -242,6 +359,7 @@ final class SharedAccess: @unchecked Sendable {
     gate.withLock {
       guard !revoked else { return }
       revoked = true
+      if marked { ftruncate(fd, 0) }
       flock(fd, LOCK_UN)
       request?.cancel()
       request = nil
@@ -259,8 +377,8 @@ final class SharedAccess: @unchecked Sendable {
       if slowest.seconds <= Self.heldLong / 2 {
         CountedErrors.record(domain: "SharedAccess", place: "held over \(Int(Self.heldLong)) s",
           code: requests == 0 ? "no request" : "many requests", expected: false,
-          details: "held \(Int(held)) s on \(kind), \(requests) requests, slowest \(Int(slowest.seconds)) s "
-            + slowest.place)
+          details: "held \(Int(held)) s on \(kind), \(story), \(requests) requests, slowest \(Int(slowest.seconds)) s "
+            + slowest.place + (made.isEmpty ? "" : ": " + made))
       }
       #endif
     }

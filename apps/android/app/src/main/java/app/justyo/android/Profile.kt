@@ -61,7 +61,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import android.view.HapticFeedbackConstants
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -74,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.Role
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -84,6 +87,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.io.File
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import uniffi.yo.*
 
 /** One settings row. The rows of a section are Material 3 Expressive segmented list items. */
@@ -245,6 +249,9 @@ internal fun fitCheck(text: String): (androidx.compose.ui.text.TextLayoutResult)
     }
 }
 
+/** One page back. The first page always stays: a second back may come before the first one is drawn, the handler still on. */
+internal fun trailBack(trail: List<String>): List<String> = if (trail.size > 1) trail.dropLast(1) else trail
+
 /** The settings pages that fit at half height without scrolling. */
 private val DeviceTrail = listOf("Profile", "Devices")
 /** As iOS: Devices and the scanner are pushed in the half sheet too. */
@@ -262,30 +269,34 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
     var devices by remember { mutableStateOf<List<YoDevice>?>(null) }
     var revision by remember { mutableIntStateOf(0) }
     var devicesError by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(page, capable, revision, s.deviceAdded) {
+    LaunchedEffect(page, capable, revision, s.devicesChanged) {
         if (capable && page in setOf("Profile", "Devices")) {
             devicesError = null
+            val origin = repo.sessions.origin
             try {
                 val (number, list) = withContext(Dispatchers.IO) { repo.deviceNumber() to repo.ownDevices() }
                 ownNumber = number
                 devices = list
             }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { devicesError = friendlyError(context, e); if (e is YoException.Replaced) repo.command { throw e } }
+            catch (e: Exception) { devicesError = friendlyError(context, e); repo.ifReplaced(e, origin) }
         }
     }
     val back = { if (trail.size > 1) trail = trail.dropLast(1) else onClose() }
     // A pushed page goes back one; on the first page the sheet's own back closes it.
-    androidx.activity.compose.BackHandler(enabled = trail.size > 1) { trail = trail.dropLast(1) }
+    androidx.activity.compose.BackHandler(enabled = trail.size > 1) { trail = trailBack(trail) }
 
     var secure by remember { mutableStateOf(false) }
     var passkeyPage by remember { mutableStateOf(false) }
     // What the screen lock opens once it confirmed it is you: the recovery key's or the passkey's screen.
-    var afterAuth by remember { mutableStateOf<String?>(null) }
+    // Saved: the screen lock may outlive this activity.
+    var afterAuth by rememberSaveable { mutableStateOf<String?>(null) }
     var googleOff by remember { mutableStateOf(false) }
     var turningOffKey by remember { mutableStateOf(false) }
     // With the vault the saved key is on no phone (issue #20): instead of showing it, a new one, shown once.
     var creatingKey by remember { mutableStateOf(false) }
+    // It is there, but the vault does not know that the person has it: typed, or a new one.
+    var confirmingKey by remember { mutableStateOf(false) }
     var turningOffPasskey by remember { mutableStateOf(false) }
     var code by remember { mutableStateOf(false) }
     var logout by remember { mutableStateOf(false) }
@@ -316,6 +327,11 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
         if (intent != null) auth.launch(intent) else if (page == "Delete Account") {
             // The banner lies under this full-height page: the button did nothing to see. Said here instead.
             needsLock = true
+        } else if (afterAuth == "key" && !s.recoverySaved) {
+            // Saved at the hub, not known to be with the person (`saveRecovery`, a share cancelled): open as it was
+            // before, or a phone without a screen lock would keep it from them.
+            afterAuth = null
+            repo.command { prepareRecovery() }; secure = true
         } else {
             afterAuth = null
             Problems.say(res.getString(R.string.problem_needs_screen_lock)) {
@@ -323,20 +339,34 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
             }
         }
     }
+    var vaultDoors by remember { mutableStateOf<List<YoVaultDoor>>(emptyList()) }
     /** The recovery key's screen; a secured account's key only after the screen lock. */
     fun openKey() {
         when {
             // The vault's key was shown when made and is kept nowhere: a new one (a key made in this session shows).
-            s.hasVault && s.secured && repo.state.value.recovery == null -> creatingKey = true
+            s.hasVault && s.secured && repo.state.value.recovery == null ->
+                // The doors not read yet: there may be one.
+                if (!s.recoveryKeyOn && (vaultDoors.isEmpty() || vaultDoors.any { it.kind.toInt() == 1 })) confirmingKey = true else creatingKey = true
             s.secured -> { afterAuth = "key"; authenticate() }
             else -> { repo.command { prepareRecovery() }; secure = true }
         }
     }
-    var vaultDoors by remember { mutableStateOf<List<YoVaultDoor>>(emptyList()) }
-    LaunchedEffect(s.hasVault, passkeyRevision, s.secured, s.recoverySaved, page) {
+    // Back in front: another device may have come or gone, or renewed a door.
+    var resumed by remember { mutableIntStateOf(0) }
+    LifecycleResumeEffect(Unit) { resumed++; onPauseOrDispose { } }
+    // The vault's doors with no switch here (another device's cloud copy), and what to add.
+    var ways by remember { mutableStateOf<WaysBack?>(null) }
+    LaunchedEffect(s.waysKey, passkeyRevision, resumed, page) {
+        val security = page == "Security"
+        if (!s.hasVault || !security) ways = null
         if (s.hasVault && page in setOf("Security", "Passkeys", "Delete Account")) {
-            vaultDoors = withContext(Dispatchers.IO) { runCatching { repo.syncedVaultDoors() }.getOrDefault(emptyList()) }
+            ways = readVault({ withContext(Dispatchers.IO) { repo.syncedVaultDoors() } }, { vaultDoors = it },
+                if (security) ({ withContext(Dispatchers.IO) { repo.waysBack() } }) else null)
         }
+    }
+    // Asked again once the vault as the hub has it is here (another device may have renewed the door).
+    val copyOpens by produceState(s.backedUp, s.backedUp, vaultDoors, page) {
+        value = withContext(Dispatchers.IO) { runCatching { repo.ownCopyOpens() }.getOrDefault(false) }
     }
     val legacyPasskey by produceState(false, s.hasVault, s.secured, passkeyPage, passkeyRevision, page) {
         if (!s.hasVault && !passkeyPage && s.secured && page in setOf("Security", "Delete Account")) {
@@ -344,6 +374,9 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
         }
     }
     val passkeyDoors = remember(vaultDoors) { vaultDoors.filter { it.kind.toInt() == 2 } }
+    val passkeyToConfirm by produceState(false, s.hasVault, vaultDoors, passkeyRevision, page) {
+        value = withContext(Dispatchers.IO) { runCatching { repo.passkeyToConfirm() }.getOrDefault(false) }
+    }
     val passkeyConfigured = if (s.hasVault) passkeyDoors.isNotEmpty() else legacyPasskey
     val encrypted by produceState<Pair<Int, Int>?>(null, s.friends, s.lastSync) {
         value = withContext(Dispatchers.IO) {
@@ -395,9 +428,12 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
         // The first page: its title alone, centred (iOS "Yodentity"), no way back; the sheet's handle or back closes it.
         // A bottom sheet's title line, not a whole app bar: the page fits at half height.
         if (page == "Profile") Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.TopCenter) {
-            Text(stringResource(R.string.settings_title), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+            RoundTripTitle(stringResource(R.string.settings_title), repo, MaterialTheme.typography.titleMedium, heading = true)
         } else TopAppBar(
-            title = { Text(title, maxLines = 1, onTextLayout = fitCheck(title)) },
+            title = {
+                if (page == "Account") RoundTripTitle(title, repo, LocalTextStyle.current)
+                else Text(title, maxLines = 1, onTextLayout = fitCheck(title))
+            },
             navigationIcon = {
                 // A full page over a half one is iOS's own sheet on top: it closes (✕) back to where it was opened.
                 val closes = page !in HalfPages && trail.dropLast(1).lastOrNull() in HalfPages
@@ -432,7 +468,7 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
                     }
                 }
                 shown == "Scan" -> DeviceScanner(repo, capable, code,
-                    onLinked = { trail = trail.dropLast(1); revision++ }, onFriendAdded = onClose)
+                    onLinked = { trail = trailBack(trail); revision++ }, onFriendAdded = onClose)
                 shown == "Licenses" -> LicensesPage()
                 // At half height the first page never scrolls: the profile card takes the room the rows leave, so the
                 // gap under the last section is the one at the top. Accessibility font sizes keep the compact card and scroll.
@@ -477,11 +513,14 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
                         Section(null, null, accountBackupRow(repo))
                         // iOS AccountSecurityPage: the three ways back on a new phone, each with its switch; the (i) above
                         // explains them. A passkey here rides on a saved recovery key, so without one its switch opens the key's screen.
-                        val keyOn = s.secured && s.recoverySaved
-                        Section(stringResource(R.string.settings_account_recovery), stringResource(if (passkeysOffered()) R.string.md_security_footer else R.string.md_security_footer_key),
+                        val keyOn = s.recoveryKeyOn
+                        Section(stringResource(R.string.settings_account_recovery),
+                            stringResource(ways?.nudge ?: if (passkeysOffered()) R.string.md_security_footer else R.string.md_security_footer_key),
                             // On opens the key's screen, saved there; off makes the saved key stop working.
                             // While on, the eye left of the switch opens the key's screen again, to show or save it.
                             Setting(stringResource(R.string.settings_recovery_key), Icons.Default.Key, badge = s.recoveryNeedsAttention, checked = keyOn,
+                                supporting = if (RecoveryRules.keyNotConfirmed(s.hasVault, vaultDoors.any { it.kind.toInt() == 1 }, keyOn))
+                                    stringResource(R.string.ways_not_confirmed) else null,
                                 action = when {
                                     !keyOn -> null
                                     s.hasVault && s.recovery == null ->
@@ -497,7 +536,11 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
                                 if (!passkeysOffered() && passkeyDoors.isEmpty()) null else Setting(
                                     stringResource(R.string.passkeys_title),
                                     Icons.Default.Fingerprint,
-                                    value = if (passkeyDoors.isEmpty()) stringResource(R.string.ways_off) else passkeyDoors.size.toString(),
+                                    value = when {
+                                        passkeyDoors.isNotEmpty() -> passkeyDoors.size.toString()
+                                        passkeyToConfirm -> stringResource(R.string.ways_not_confirmed)
+                                        else -> stringResource(R.string.ways_off)
+                                    },
                                     onClick = { open("Passkeys") },
                                 )
                             } else {
@@ -511,20 +554,26 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
                                 })
                             },
                             // Spec "Key material only in an end-to-end encrypted cloud": on only with a screen lock and Google's backup on.
-                            if (BuildConfig.FLOSS) null else Setting(stringResource(R.string.google_backup_row), Icons.Default.Cloud, checked = s.backedUp, badge = s.backupMissing,
+                            if (BuildConfig.FLOSS) null else Setting(stringResource(R.string.google_backup_row), Icons.Default.Cloud, checked = copyOpens, badge = s.backupMissing,
+                                // There, but opening nothing any more: no switch here changes that.
+                                enabled = copyOpens || !s.backedUp,
                                 supporting = when {
                                     s.backedUp || !s.googleBackup -> null
                                     s.backupMissingReason == CloudMissing.DEVICE_BACKUP -> stringResource(R.string.google_backup_turn_on_device_backup)
+                                    s.backupMissingReason == null -> stringResource(R.string.google_backup_retries)
                                     else -> stringResource(R.string.google_backup_needs_screen_lock_short)
                                 }, onChecked = { on ->
                                     when {
                                         !on -> googleOff = true
-                                        !s.googleBackup -> repo.command { googleBackup(true) }
+                                        !s.googleBackup || s.backupMissingReason == null -> repo.command { googleBackup(true) }
                                         else -> openSystemSettings(context,
                                             if (s.backupMissingReason == CloudMissing.DEVICE_BACKUP) "android.settings.BACKUP_AND_RESET_SETTINGS"
                                             else android.provider.Settings.ACTION_SECURITY_SETTINGS)
                                     }
                                 }),
+                            // Another device's (an iPhone's iCloud Keychain, another Android's Google backup): no switch here changes it.
+                            ways?.cloudBackup?.let { Setting(stringResource(R.string.ways_cloud), Icons.Default.Cloud,
+                                supporting = stringResource(R.string.ways_other_device), value = stringResource(it)) },
                             titleAction = {
                                 IconButton(onClick = { showingRecoveryHelp = true }, Modifier.size(36.dp)) {
                                     Icon(Icons.Outlined.Info, stringResource(R.string.how_recovery_works))
@@ -532,7 +581,7 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
                             },
                         )
                     }
-                    shown == "Passkeys" -> PasskeysPage(repo, vaultDoors, refresh = { passkeyRevision++ },
+                    shown == "Passkeys" -> PasskeysPage(repo, vaultDoors, passkeyToConfirm, refresh = { passkeyRevision++ },
                         onNewRecoveryKey = ::openKey)
                     // iOS BlockedPage: who may ask and blocking one more, then the blocked contacts.
                     shown == "Blocked" -> {
@@ -564,7 +613,7 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
                             Setting(stringResource(R.string.ui_left_handed), Icons.Default.PanTool, checked = s.leftHanded,
                                 onChecked = { on -> repo.command { settings(left = on) } }))
                     }
-                    shown == "Devices" -> DevicesPage(repo, ownNumber, devices, devicesError, { revision++ }, { open("Scan") })
+                    shown == "Devices" -> DevicesPage(repo, s.hasVault, ownNumber, devices, devicesError, { revision++ }, { open("Scan") })
                     // iOS HelpPage: the tutorial, then Status and About & Licenses with the version.
                     shown == "Help" -> {
                         HelpHero(Modifier.padding(bottom = 20.dp))
@@ -615,6 +664,7 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
     if (secure) RecoverySheet(model, s, onClose = { secure = false; repo.forgetShownRecovery() },
         onDone = { secure = false; repo.forgetShownRecovery(); if (page != "Security") open("Security") })
     if (!s.hasVault && passkeyPage) PasskeySheet(model, passkeyConfigured) { passkeyPage = false; passkeyRevision++ }
+    if (confirmingKey) ConfirmKeyDialog(repo, onClose = { confirmingKey = false }, onNew = { confirmingKey = false; creatingKey = true })
     // A new key in place of the vault's (issue #20): made, then shown once on the key's screen.
     if (creatingKey) AlertDialog(
         onDismissRequest = { creatingKey = false },
@@ -637,7 +687,7 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
         title = { Text(stringResource(R.string.turn_off_recovery_key)) },
         text = { Text(stringResource(when {
             passkeyBlocksKeyOff -> R.string.turn_off_passkey_first
-            BuildConfig.FLOSS || passkeyConfigured || !s.backedUp -> R.string.turn_off_recovery_key_message
+            BuildConfig.FLOSS || passkeyConfigured || !copyOpens -> R.string.turn_off_recovery_key_message
             else -> R.string.turn_off_recovery_key_google
         })) },
         // A passkey door is made anew with the new key's new K: the passkey is asked once more (spec 2.4). A phone that
@@ -710,11 +760,18 @@ private val HalfPages = setOf("Profile", "Account", "Blocked", "Security", "Pass
         )
     }
     // iOS: a secured account goes without a word; an unsecured one is told what it loses.
+    val unsavedKey by produceState(false, logout, s.secured) { value = withContext(Dispatchers.IO) { repo.unsavedRecovery() } }
     if (logout) AlertDialog(
         onDismissRequest = { logout = false },
         icon = { Icon(Icons.AutoMirrored.Filled.Logout, null) },
         title = { Text(stringResource(R.string.ui_sign_out_cd2476)) },
-        text = if (s.secured || s.recoveryPasskey) null else { { Text(stringResource(R.string.sign_out_unsecured)) } },
+        text = when {
+            unsavedKey -> R.string.sign_out_unsaved_key
+            s.recoveryPasskey -> null
+            !s.secured -> R.string.sign_out_unsecured
+            !s.recoveryKeyOn -> R.string.sign_out_check_key
+            else -> null
+        }?.let { { Text(stringResource(it)) } },
         confirmButton = { TextButton(onClick = { logout = false; repo.command { signOut(byPerson = true); onClose() } },
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
             Text(stringResource(R.string.ui_sign_out))
@@ -1034,6 +1091,7 @@ private fun inviteCard(context: Context, name: String, code: InviteCode): Bitmap
             if (!BuildConfig.FLOSS) item(Icons.Default.Cloud, stringResource(R.string.google_backup_row), stringResource(when {
                 s.backedUp -> R.string.google_backup_footer
                 s.googleBackup && s.backupMissingReason == CloudMissing.DEVICE_BACKUP -> R.string.google_backup_off_device_backup
+                s.googleBackup && s.backupMissingReason == null -> R.string.google_backup_retries
                 s.googleBackup -> R.string.google_backup_off
                 else -> R.string.google_backup_turned_off
             }))
@@ -1156,27 +1214,35 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
 /** Status (iOS StatusPage): crashes, usage, then the server and this phone's part. Tapping the Yos row cycles its view. */
 @Composable private fun StatusPage(model: YoViewModel, s: AppState, connected: Boolean, open: (String) -> Unit) {
     val repo = model.repository
-    val res = LocalResources.current
     val context = LocalContext.current
-    var trip by remember { mutableStateOf<String?>(null) }
-    var probing by remember { mutableStateOf(false) }
-    var renewing by remember { mutableStateOf(false) }
-    var renewFailed by remember { mutableStateOf<String?>(null) }
+    val trip = RoundTrip.shared
+    val measuring = trip.running && trip.isOf(repo.sessions.now?.id)
+    // The core moves to another node by itself: read again each second, nothing is sent.
+    val node by produceState(connectedNode()) { while (true) { delay(1000); value = connectedNode() } }
     var crashOn by remember { mutableStateOf(repo.crashes.enabled) }
     var yosView by rememberSaveable { mutableIntStateOf(0) }
     val notifications by model.notificationsEnabled.collectAsStateWithLifecycle()
     val pushSession by repo.pushSession.collectAsStateWithLifecycle()
     val relay by HubTransport.viaOhttp.collectAsStateWithLifecycle()
     val pushReady = pushSession == repo.sessionId
-    // floss: the kept connection, or UnifiedPush once the hub took its endpoint.
-    val ready = if (BuildConfig.FLOSS) pushReady || s.keepConnection else pushReady
-    // floss, Push Via: the distributor ("ntfy") once the hub has its endpoint, else the kept connection. A tap lists
+    // floss: what wakes Yo now, as `PushWays` decided it: the push app once it woke Yo, or the kept connection.
+    val way by remember { Push.way(context) }.collectAsStateWithLifecycle()
+    val ready = if (BuildConfig.FLOSS) way != Way.NONE else pushReady
+    // floss, Push Via: the distributor ("ntfy") while it wakes Yo, else the kept connection. A tap lists
     // the distributors installed (several and none the default: the user picks); `picks` reads them again after.
     var picks by remember { mutableIntStateOf(0) }
     var choosing by remember { mutableStateOf(false) }
-    val distributor = remember(pushSession, s.keepConnection, picks) { if (BuildConfig.FLOSS) Push.distributorLabel(context) else null }
+    val distributor = remember(pushSession, way, picks) { if (BuildConfig.FLOSS) Push.distributorLabel(context) else null }
     val distributors = remember(picks) { Push.distributors(context) }
-    val via = if (pushReady && !s.keepConnection) distributor ?: "UnifiedPush" else stringResource(R.string.status_connection)
+    val pushRefused by repo.pushRefused.collectAsStateWithLifecycle()
+    // Back from the push app, opened now: read again.
+    LifecycleResumeEffect(Unit) { picks++; onPauseOrDispose { } }
+    val unopened = remember(pushSession, way, picks) { Push.unopened(context) }
+    val via = when (way) {
+        Way.PUSH -> distributor ?: "UnifiedPush"
+        Way.CONNECTION -> stringResource(R.string.status_connection)
+        Way.NONE -> stringResource(R.string.ui_waiting)
+    }
     if (choosing) AlertDialog(
         onDismissRequest = { choosing = false },
         title = { Text(stringResource(R.string.status_push_via)) },
@@ -1185,7 +1251,7 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
                 distributors.forEach { (name, label) ->
                     ListItem(headlineContent = { Text(label) }, trailingContent = { RadioButton(label == distributor, onClick = null) },
                         modifier = Modifier.selectable(label == distributor) {
-                            choosing = false; Push.use(context, name); picks++
+                            choosing = false; repo.pushRefused.value = false; Push.use(context, name); picks++
                         })
                 }
             }
@@ -1207,42 +1273,46 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
             listOf("${s.sent + s.received}", "↑${s.sent} · ↓${s.received}", mostYos)[yosView], onClick = { yosView = (yosView + 1) % 3 }),
         Setting(stringResource(R.string.ui_friends), Icons.Default.People, s.friends.count { !it.blocked && it.group == null }.toString()),
     )
-    Section(stringResource(R.string.status_server), null,
-        Setting(stringResource(R.string.status_notifications), Icons.Default.Notifications,
-            stringResource(when {
-                !notifications -> R.string.status_not_allowed
-                ready -> R.string.status_ready
-                BuildConfig.FLOSS -> R.string.ui_waiting
-                else -> R.string.status_no_token
-            }),
+    // With large text a value goes under its title: beside it a long one left the title no room ("Ve-rbu-nd-en").
+    val largeText = LocalDensity.current.fontScale > 1.3f
+    val push = stringResource(when {
+        !notifications -> R.string.status_not_allowed
+        ready -> R.string.status_ready
+        BuildConfig.FLOSS -> R.string.ui_waiting
+        else -> R.string.status_no_token
+    })
+    Section(stringResource(R.string.status_notifications), gap = if (BuildConfig.FLOSS) 20.dp else 8.dp, rows = arrayOf(
+        Setting(stringResource(R.string.status_push_notifications), Icons.Default.Notifications,
+            push.takeIf { !largeText }, supporting = push.takeIf { largeText },
             good = if (!notifications) false else if (ready) true else null,
             onClick = if (notifications) null else { { openNotificationSettings(context) } }),
         if (!BuildConfig.FLOSS) null else Setting(stringResource(R.string.status_push_via), Icons.Default.CellTower, via,
+            supporting = when {
+                unopened != null -> stringResource(R.string.status_push_unopened, unopened)
+                pushRefused -> stringResource(R.string.status_push_refused, distributor ?: "UnifiedPush")
+                distributor != null && way == Way.CONNECTION -> stringResource(R.string.status_push_unproven, distributor)
+                else -> null
+            },
             onClick = if (distributors.isEmpty()) null else { { picks++; choosing = true } }),
-        // As Signal's: a new token to the hub. What failed is said on the row as well: the red banner is under this sheet.
-        // The failure under the title: as the row's value it took the title's width ("Registrat-ion" broke in two).
-        if (BuildConfig.FLOSS) null else Setting(stringResource(R.string.settings_renew_push), supporting = renewFailed, good = renewFailed?.let { false },
-            enabled = !renewing && s.username != null, leading = {
-            Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-                if (renewing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else Icon(Icons.Default.Refresh, null)
-            }
-        }, onClick = {
-            renewing = true; renewFailed = null
-            repo.command {
-                try { renewPush() } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                    renewFailed = productProblemText(Problems.problemOf(e), Words)  // l10n: core (the core's problem words stay English)
-                    Problems.report(e) { command { renewPush() } }
-                } finally { renewing = false }
-            }
-        }),
+    ))
+    if (!BuildConfig.FLOSS) RenewPushButton(repo, enabled = s.username != null)
+    // The node the requests go to now (#45), else the hub's shared host.
+    val server = if (!connected) stringResource(R.string.ui_waiting) else when (val at = node) {
+        YoNode.Frankfurt -> stringResource(R.string.status_place_frankfurt)
+        YoNode.Tokyo -> stringResource(R.string.status_place_tokyo)
+        YoNode.Chicago -> stringResource(R.string.status_place_chicago)
+        is YoNode.Named -> at.name
+        null -> stringResource(R.string.status_shared_server)
+    }
+    Section(stringResource(R.string.status_server), null,
         Setting(stringResource(R.string.ui_hub), Icons.Default.Cloud, stringResource(if (connected) R.string.ui_connected else R.string.ui_waiting), good = connected),
+        Setting(stringResource(R.string.status_connected_to), Icons.Default.Dns, server.takeIf { !largeText }, supporting = server.takeIf { largeText }),
         Setting(stringResource(R.string.ui_round_trip), Icons.Default.Speed,
-            if (probing) stringResource(R.string.ui_checking) else trip ?: stringResource(R.string.ui_not_checked), enabled = !probing, onClick = {
-                probing = true
-                repo.command {
-                    try { trip = roundTrip()?.let { "$it ms" } ?: res.getString(R.string.ui_no_reply) } finally { probing = false }
-                }
-            }),
+            when {
+                measuring -> stringResource(R.string.ui_checking)
+                !trip.measured || !trip.isOf(repo.sessions.now?.id) -> stringResource(R.string.ui_not_checked)
+                else -> trip.milliseconds?.let { "$it ms" } ?: stringResource(R.string.ui_no_reply)
+            }, enabled = !measuring, onClick = { trip.start(repo, quiet = true) }),
         // Oblivious HTTP (spec 4.1): the hub's proxy sees only IP, time and size; direct only in a measuring build.
         Setting(stringResource(R.string.ui_privacy_relay), Icons.Default.Shield,
             when (relay) { true -> "OHTTP"; false -> stringResource(R.string.ui_direct); null -> stringResource(R.string.ui_checking) },
@@ -1253,6 +1323,32 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
     )
 }
 
+
+/** As Signal's: a new token to the hub. Loading and done on the button itself; what failed under it as well: the red
+ *  banner is under this sheet. */
+@Composable private fun RenewPushButton(repo: Repository, enabled: Boolean) {
+    val renewal by repo.push.renewal.collectAsStateWithLifecycle()
+    val renewing = renewal == PushRegistration.Renewal.Running
+    val renewed = renewal == PushRegistration.Renewal.Done
+    val failed = (renewal as? PushRegistration.Renewal.Failed)?.let {
+        if (it.error == null) stringResource(R.string.status_no_token)
+        else productProblemText(Problems.problemOf(it.error), Words)  // l10n: core (the core's problem words stay English)
+    }
+    LaunchedEffect(renewed) { if (renewed) { delay(3000); repo.push.seen() } }
+    Column(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
+        FilledTonalButton(enabled = enabled && !renewing, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { repo.renewPush() }) {
+            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                if (renewing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                else Icon(if (renewed) Icons.Default.Check else Icons.Default.Refresh, null)
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(if (renewed) R.string.settings_done else R.string.settings_renew_push),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite }, textAlign = TextAlign.Center)
+        }
+        failed?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+    }
+}
 
 @Composable private fun Monospace(text: String) {
     SelectionContainer { Text(text, Modifier.padding(vertical = 8.dp), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
@@ -1377,7 +1473,6 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
     status?.let { st ->
         Section(null, null,
             Setting(stringResource(R.string.ui_hub_connected), Icons.Default.Cloud, stringResource(if (connected) R.string.ui_connected else R.string.ui_waiting), good = connected),
-            Setting(stringResource(R.string.ui_hub_signed), Icons.Default.Verified, stringResource(if (st.hubSigned) R.string.ui_yes else R.string.ui_not_checked), good = st.hubSigned),
             Setting(stringResource(R.string.ui_post_quantum), Icons.Default.Shield, res.getString(R.string.part_of_total, st.pqSessions.toInt(), st.devices.toInt())),
             Setting(stringResource(R.string.ui_keys_at_hub), Icons.Default.Key, st.prekeysAtHub.toString()),
             Setting(stringResource(R.string.key_age), Icons.Default.Schedule, st.signedPrekeyDays.toString()),
@@ -1471,6 +1566,7 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
         dismissButton = { TextButton(onClick = { confirmingVerify = false }) { Text(stringResource(R.string.settings_cancel)) } },
     )
     if (scanning) QrScanner(title = stringResource(R.string.settings_scan_qr), cancel = stringResource(R.string.settings_cancel),
+        denied = stringResource(R.string.settings_camera_denied), unavailable = stringResource(R.string.settings_no_camera),
         onClose = { scanning = false }, onCode = { qr ->
         scanning = false
         repo.command {
@@ -1527,8 +1623,8 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
  *  button (black label, no purple on purple) and its quiet links. The close button top right leaves at any time. */
 @Composable private fun RecoveryScreen(icon: ImageVector, title: String, line: String, step: String, stepDone: Boolean,
     problem: String?, idle: Boolean, button: String, buttonIcon: ImageVector?, onButton: () -> Unit, onClose: () -> Unit,
-    links: @Composable RowScope.() -> Unit = {}, content: @Composable ColumnScope.() -> Unit = {}) {
-    androidx.compose.ui.window.Dialog(onDismissRequest = { if (idle) onClose() }, properties = androidx.compose.ui.window.DialogProperties(
+    closable: Boolean = idle, links: @Composable RowScope.() -> Unit = {}, content: @Composable ColumnScope.() -> Unit = {}) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = { if (closable) onClose() }, properties = androidx.compose.ui.window.DialogProperties(
         usePlatformDefaultWidth = false, decorFitsSystemWindows = false, dismissOnClickOutside = false)) {
         val window = (androidx.compose.ui.platform.LocalView.current.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
         SideEffect { window?.isNavigationBarContrastEnforced = false }
@@ -1569,7 +1665,7 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
                     }
                     Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, content = links)
                 }
-                FilledTonalIconButton(onClick = onClose, enabled = idle, modifier = Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 12.dp),
+                FilledTonalIconButton(onClick = onClose, enabled = closable, modifier = Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 12.dp),
                     colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Color.White.copy(alpha = 0.18f), contentColor = Color.White)) {
                     Icon(Icons.Default.Close, stringResource(R.string.settings_close))
                 }
@@ -1599,6 +1695,36 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
     // Kept this time by showing it, not by saving: the step says "Shown".
     var keptByShowing by remember { mutableStateOf(false) }
     var sharing by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    // The key would take another's place: asked, then the step it was for goes on.
+    var replacing by remember { mutableStateOf<Pair<Boolean, () -> Unit>?>(null) }
+    // A step begun in one turn of the screen ends with it: paused or gone, nothing is shown or handed over any more.
+    val screen = remember { object { val turn = RecoveryScreenTurn(); var name: String? = null } }
+    /** Every way the key leaves this screen: saved at the hub first, and only then `give`; not saved, it stays here. */
+    fun keepThen(replace: Boolean = false, give: () -> Unit) {
+        if (busy) return
+        busy = true; problem = null
+        val step = screen.turn.Step()
+        model.repository.command {
+            try {
+                screen.name = keepRecovery(replace) { withContext(Dispatchers.Main) { Passkeys.assert(context).also { step.asked() } } }
+                withContext(Dispatchers.Main) { if (step.goesOn) give() }
+            } catch (e: CancellationException) { throw e } catch (e: RecoveryReplaces) {
+                replacing = e.sure to { keepThen(true, give) }
+            } catch (_: androidx.credentials.exceptions.GetCredentialCancellationException) {
+            } catch (e: Exception) {
+                problem = res.getString(R.string.recovery_save_failed)
+                throw e
+            } finally { busy = false }
+        }
+    }
+    fun share(key: String) {
+        val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,
+            res.getString(R.string.ui_yo_recovery_key_for, s.username.orEmpty(), key.chunked(4).joinToString(" ")))
+        val chosen = android.app.PendingIntent.getBroadcast(context, 0, Intent(context, RecoveryKeyShared::class.java).putExtra("key", screen.name),
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE)
+        context.startActivity(Intent.createChooser(share, res.getString(R.string.recovery_share), chosen.intentSender))
+    }
     // Opened on a secured account: the key shown is the one already saved.
     LaunchedEffect(s.recovery, s.recoverySaved) {
         if (s.secured && s.recoverySaved && s.recovery != null && withContext(Dispatchers.IO) { model.repository.savedRecovery() } == s.recovery) keySaved = true
@@ -1609,7 +1735,7 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
             try {
                 val key = state.value.recovery ?: error(res.getString(R.string.ui_recovery_key_missing))
                 context.contentResolver.openOutputStream(uri)?.use { write(it, key) } ?: error(res.getString(R.string.ui_couldn_t_save_the_recovery_key))
-                if (!keySaved) { if (state.value.secured) markRecoverySaved() else keepRecovery() }
+                markRecoverySaved(screen.name)
                 keySaved = true; keptByShowing = false
             } finally { busy = false }
         }
@@ -1625,27 +1751,32 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
     // Gone from the screen however it went (closed, done, the activity made again): with the vault the key it showed
     // is forgotten (shown once, kept nowhere, issue #20).
-    DisposableEffect(Unit) { onDispose { model.repository.forgetShownRecovery() } }
+    DisposableEffect(Unit) { onDispose { screen.turn.close(); model.repository.forgetShownRecovery() } }
     DisposableEffect(lifecycle) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event -> if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) shown = false }
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            // Stopped too: left from the passkey's sheet, with the screen paused already.
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE || event == androidx.lifecycle.Lifecycle.Event.ON_STOP) { shown = false; screen.turn.left() }
+        }
         lifecycle.lifecycle.addObserver(observer); onDispose { lifecycle.lifecycle.removeObserver(observer) }
     }
     val key = s.recovery
     val ready = key?.length == 64
     val idle = !busy
     fun show() {
-        shown = !shown
         // Seen counts as kept, as saved does: the step is ticked and the button becomes Done.
-        if (shown && !keySaved) model.repository.command {
-            busy = true
-            try { if (state.value.secured) markRecoverySaved() else keepRecovery(); keySaved = true; keptByShowing = true }
-            finally { busy = false }
-        }
+        if (shown || keySaved) shown = !shown else keepThen { shown = true }
+    }
+    // Kept once it really was on the screen: a frame with it drawn, and the screen still in front.
+    LaunchedEffect(shown, key) {
+        if (!shown || key == null) return@LaunchedEffect
+        repeat(2) { withFrameNanos { } }
+        if (!keySaved) { keySaved = true; keptByShowing = true }
+        model.repository.command { markRecoverySaved(screen.name) }
     }
     RecoveryScreen(Icons.Default.Key, stringResource(R.string.settings_recovery_key), stringResource(R.string.settings_recovery_key_line),
         when { !keySaved -> ""; keptByShowing -> stringResource(R.string.settings_shown); else -> stringResource(R.string.settings_saved) }, keySaved,
-        null, idle, stringResource(if (keySaved) R.string.settings_done else R.string.settings_save_recovery_key), if (keySaved) null else Icons.Default.Share,
-        onButton = { if (keySaved) onDone() else if (ready) sharing = true }, onClose = onClose,
+        problem, idle, stringResource(if (keySaved) R.string.settings_done else R.string.settings_save_recovery_key), if (keySaved) null else Icons.Default.Share,
+        onButton = { if (keySaved) onDone() else if (ready) sharing = true }, onClose = onClose, closable = true,
         links = {
             if (keySaved) {
                 RecoveryLink(stringResource(R.string.settings_save_again), Icons.Default.Share, ready && idle) { sharing = true }
@@ -1666,20 +1797,68 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
         icon = { Icon(Icons.Default.Key, null) },
         title = { Text(stringResource(R.string.settings_recovery_key)) },
         text = { Text(stringResource(R.string.ui_anyone_with_this_key_can_sign_in_as_you_keep_it_safe_and_don)) },
-        confirmButton = { TextButton(onClick = { sharing = false; save.launch(res.getString(R.string.ui_yo_recovery_key_txt)) }) { Text(stringResource(R.string.ui_save)) } },
+        confirmButton = { TextButton(onClick = { sharing = false; keepThen { save.launch(res.getString(R.string.ui_yo_recovery_key_txt)) } }) { Text(stringResource(R.string.ui_save)) } },
         dismissButton = {
             Row {
-                TextButton(onClick = { sharing = false; saveImage.launch(res.getString(R.string.ui_yo_recovery_key_png)) }) { Text(stringResource(R.string.ui_save_image)) }
-                if (key != null && ready) TextButton(onClick = {
-                    sharing = false
-                    val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,
-                        res.getString(R.string.ui_yo_recovery_key_for, s.username.orEmpty(), key.chunked(4).joinToString(" ")))
-                    context.startActivity(Intent.createChooser(share, res.getString(R.string.recovery_share)))
-                }) { Text(stringResource(R.string.recovery_share)) }
+                TextButton(onClick = { sharing = false; keepThen { saveImage.launch(res.getString(R.string.ui_yo_recovery_key_png)) } }) { Text(stringResource(R.string.ui_save_image)) }
+                if (key != null && ready) TextButton(onClick = { sharing = false; keepThen { share(key) } }) {
+                    Text(stringResource(R.string.recovery_share))
+                }
             }
         },
     )
+    replacing?.let { (sure, go) -> ReplaceRecoveryDialog(sure, { replacing = null }, go) }
 }
+
+/** The vault's recovery key typed by the person who has it: it counts from then on, and none is made ([onNew]: they have
+ *  it no more). */
+@Composable private fun ConfirmKeyDialog(repo: Repository, onClose: () -> Unit, onNew: () -> Unit) {
+    val res = LocalResources.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var typed by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onClose() },
+        icon = { Icon(Icons.Default.Key, null) },
+        title = { Text(stringResource(R.string.settings_recovery_confirm_title)) },
+        text = {
+            Column {
+                Text(stringResource(R.string.settings_recovery_confirm_message))
+                OutlinedTextField(typed, { typed = it; problem = null }, Modifier.fillMaxWidth().padding(top = 12.dp), singleLine = true,
+                    enabled = !busy, isError = problem != null, keyboardOptions = RecoveryKeyKeyboard,
+                    supportingText = problem?.let { { Text(it) } })
+            }
+        },
+        confirmButton = {
+            Column(horizontalAlignment = Alignment.End) {
+                TextButton(enabled = !busy && typed.isNotBlank(), onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            if (withContext(Dispatchers.IO) { repo.confirmRecoveryKey(typed) }) onClose()
+                            else problem = res.getString(R.string.settings_recovery_confirm_wrong)
+                        } catch (e: CancellationException) { throw e } catch (e: Exception) { problem = friendlyError(context, e)
+                        } finally { busy = false }
+                    }
+                }) { Text(stringResource(R.string.passkey_confirm)) }
+                TextButton(enabled = !busy, onClick = onNew) { Text(stringResource(R.string.passkey_create_new)) }
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text(stringResource(R.string.settings_cancel)) } },
+    )
+}
+
+/** A recovery key would take another's place at the hub: asked first. */
+@Composable private fun ReplaceRecoveryDialog(sure: Boolean, onClose: () -> Unit, onReplace: () -> Unit) = AlertDialog(
+    onDismissRequest = onClose,
+    icon = { Icon(Icons.Default.Key, null) },
+    title = { Text(stringResource(R.string.recovery_replace_title)) },
+    text = { Text(stringResource(if (sure) R.string.recovery_replace else R.string.recovery_replace_unsure)) },
+    confirmButton = { TextButton(onClick = { onClose(); onReplace() }) { Text(stringResource(R.string.recovery_replace_go)) } },
+    dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.settings_cancel)) } },
+)
 
 
 /** The passkey (iOS PasskeySheet), from the account page: create it, then try it once, as not every password manager
@@ -1694,6 +1873,7 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     val idle = !busy
+    var replacing by remember { mutableStateOf<Pair<Boolean, () -> Unit>?>(null) }
     // `failed`: the line when it went wrong (iOS: creating says so, trying says "That didn't work").
     fun step(failed: Int, work: suspend () -> Unit) = scope.launch {
         busy = true; problem = null
@@ -1714,8 +1894,11 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
         val id = created ?: return@step
         val (_, user) = model.repository.passkeyAccount() ?: return@step
         val answer = Passkeys.confirm(context, id, user)
-        withContext(Dispatchers.IO) { model.repository.keepPasskey(answer) }
-        created = null; on = true
+        suspend fun keep(replace: Boolean) {
+            withContext(Dispatchers.IO) { model.repository.keepPasskey(answer, replace) }
+            created = null; on = true
+        }
+        try { keep(false) } catch (e: RecoveryReplaces) { replacing = e.sure to { step(R.string.passkey_try_again) { keep(true) } } }
     }
     RecoveryScreen(Icons.Default.Fingerprint, stringResource(R.string.settings_passkey), stringResource(R.string.passkey_line),
         stringResource(when { on -> R.string.settings_passkey_on; created != null -> R.string.settings_passkey_step_try; else -> R.string.settings_passkey_step_create }), on,
@@ -1723,6 +1906,7 @@ private val AppIcons = listOf<Pair<String?, Int>>(null to R.string.icon_default,
         when { on -> stringResource(R.string.settings_done); created != null -> stringResource(R.string.passkey_try); else -> stringResource(R.string.settings_create_passkey) },
         if (!on && created != null) Icons.Default.Fingerprint else null,
         onButton = { when { on -> onClose(); created != null -> check(); else -> create() } }, onClose = onClose)
+    replacing?.let { (sure, go) -> ReplaceRecoveryDialog(sure, { replacing = null }, go) }
 }
 
 /** A page of Android's own settings, or its first page where this phone has no such page. */
@@ -1791,3 +1975,15 @@ fun rowVersion(): String = shownVersion().let { if (it.contains(" (build ")) it.
 fun shownVersion(): String =
     if (BuildConfig.VERSION_NAME.contains('-') && !BuildConfig.VERSION_NAME.endsWith("-dev")) BuildConfig.VERSION_NAME.replaceFirst('-', ' ')
     else "${BuildConfig.VERSION_NAME} (build ${BuildConfig.YO_BUILD})"
+
+/** An app was chosen in the share sheet: the person has the key (its name, `Repository.keepRecovery`, never the key). Not
+ *  the key's screen's own receiver, which is gone once the phone turned or Android closed Yo behind the sheet. */
+class RecoveryKeyShared : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val repo = (context.applicationContext as YoApplication).repository
+        val done = goAsync()
+        repo.command {
+            try { withTimeoutOrNull(9_000) { state.first { !it.loading }; markRecoverySaved(intent.getStringExtra("key")) } } finally { done.finish() }
+        }
+    }
+}

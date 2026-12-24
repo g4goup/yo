@@ -11,6 +11,19 @@ fn people(hub: &TestHub, n: usize) -> Vec<Client> {
     (0..n as u64).map(|i| register(Http::new(hub.url()), &username(base + i * 7), None)).collect()
 }
 
+/// A hub that lets an account have more than one device.
+fn several_devices() -> TestHub {
+    let mut config = oy_hub::config::Config::for_tests();
+    config.yo_mut().add_devices = true;
+    TestHub::start_with(config, "127.0.0.1:0")
+}
+
+/// Another device of `client`'s account.
+fn second_device(http: std::sync::Arc<Http>, name: &str, client: &Client) -> Client {
+    let push = oyip::net::api::Push::none();
+    Client::register_username(http, name, Some(client.account_secret()), None, push).unwrap()
+}
+
 /// What a client gets in a few rounds of its inbox.
 fn take(c: &mut Client) -> Vec<Event> {
     (0..3).flat_map(|_| c.sync(0).unwrap()).collect()
@@ -73,11 +86,15 @@ fn a_group_yo_reaches_every_member_also_without_their_profile_key() {
 }
 
 /// Added, removed, renamed, left: everyone in it before and after fetches the new revision; who is out sees the group
-/// as left, gets nothing more and cannot change it.
+/// as left, gets nothing more and cannot change it. Ben and Dana, strangers, said yes: he tells of his leaving sealed on
+/// the group's endorsements, never signed.
 #[test]
 fn members_come_and_go_and_who_is_out_gets_nothing() {
     let hub = TestHub::start();
-    let mut p = people(&hub, 4);
+    let base = random_u64() % 1_000_000_000;
+    let lines: Vec<_> = (0..4).map(|_| Http::new(hub.url())).collect();
+    let mut p: Vec<Client> =
+        (0..4u64).map(|i| register(lines[i as usize].clone(), &username(base + i * 7), None)).collect();
     let [a, b, c, d] = p.as_mut_slice() else { unreachable!() };
     let (id, _) = a.create_group("CREW", &[b.user_id().to_owned(), c.user_id().to_owned()]).unwrap();
     take(b);
@@ -101,14 +118,23 @@ fn members_come_and_go_and_who_is_out_gets_nothing() {
     assert!(c.add_to_group(&id, &[c.user_id().to_owned()]).is_err());
     // Dana renames it, Ben leaves.
     d.rename_group(&id, "GANG").unwrap();
-    take(b);
+    for _ in 0..2 {
+        for x in [&mut *b, &mut *d] {
+            x.accept_group(&id).unwrap();
+            take(x);
+        }
+        take(a);
+    }
+    let named = signed_to(&lines[1], a) + signed_to(&lines[1], d);
+    let before = view(d, &id).revision;
     b.leave_group(&id).unwrap();
+    assert_eq!(signed_to(&lines[1], a) + signed_to(&lines[1], d), named, "his leaving names nobody");
     take(a);
     take(d);
     assert!(view(b, &id).left);
     for x in [&*a, &*d] {
         let g = view(x, &id);
-        assert_eq!((g.name.as_str(), g.revision, g.members.clone()), ("GANG", 5, ids(&[a, d])));
+        assert_eq!((g.name.as_str(), g.revision, g.members.clone()), ("GANG", before + 1, ids(&[a, d])));
     }
 }
 
@@ -164,7 +190,7 @@ fn a_strangers_group_is_a_request_a_contacts_is_joined() {
     assert_eq!(view(a, &id).name, "YES");
 }
 
-/// At most 20 accounts in a group, its maker among them.
+/// At most 20 accounts in a group, its maker among them, until the app gives the client the hub's limit.
 #[test]
 fn a_group_has_twenty_members_at_most() {
     let hub = TestHub::start();
@@ -175,7 +201,39 @@ fn a_group_has_twenty_members_at_most() {
     assert!(a.groups().is_empty());
 }
 
-/// The last member leaving ends the group at the hub, without an error.
+/// Past 20 where the hub says so: the app asks it and tells the client; one more than the hub takes is refused.
+#[test]
+fn a_group_grows_to_the_size_the_hub_names() {
+    let mut config = oy_hub::config::Config::for_tests();
+    config.yo_mut().group_size = 23;
+    let hub = TestHub::start_with(config, "127.0.0.1:0");
+    let mut p = people(&hub, 24);
+    let all: Vec<String> = p.iter().map(|c| c.user_id().to_owned()).collect();
+    assert_eq!(p[0].group_size(), 20);
+    let size = Client::hub_group_size(&*Http::new(hub.url())).unwrap();
+    assert_eq!(size, 23);
+    p[0].set_group_size(size);
+    let id = p[0].create_group("LARGE", &all[1..22]).unwrap().0;
+    p[0].add_to_group(&id, &all[22..23]).unwrap();
+    let refused = p[0].add_to_group(&id, &all[23..]);
+    assert!(matches!(refused, Err(yo_core::Error::GroupFull(23))), "{refused:?}");
+    p[0].set_group_size(50);
+    assert!(p[0].add_to_group(&id, &all[23..]).is_err(), "the hub holds its limit by itself");
+    p[0].send_group(&id, Content::Yo).unwrap();
+    for c in &mut p[1..23] {
+        assert_eq!(group_yos(&take(c)).len(), 1);
+        assert_eq!(view(c, &id).members.len(), 23);
+    }
+    // A member that never asked for the limit still renames and leaves.
+    p[5].accept_group(&id).unwrap();
+    p[5].rename_group(&id, "STILL").unwrap();
+    p[5].leave_group(&id).unwrap();
+    take(&mut p[0]);
+    assert_eq!((view(&p[0], &id).members.len(), view(&p[0], &id).name.as_str()), (22, "STILL"));
+}
+
+/// The last member leaving ends the group at the hub, without an error. Who left before had said yes: the word of it goes
+/// sealed on the group's endorsement (who did not is not heard of, never told signed).
 #[test]
 fn the_last_member_can_leave() {
     let hub = TestHub::start();
@@ -183,11 +241,77 @@ fn the_last_member_can_leave() {
     let [a, b] = p.as_mut_slice() else { unreachable!() };
     let (id, _) = a.create_group("PAIR", &[b.user_id().to_owned()]).unwrap();
     take(b);
+    b.accept_group(&id).unwrap();
+    take(a);
+    take(b);
     b.leave_group(&id).unwrap();
     take(a);
     assert!(matches!(a.send_group(&id, Content::Yo), Err(yo_core::Error::GroupEmpty)));
     a.leave_group(&id).unwrap();
     assert!(view(a, &id).left);
+}
+
+/// The hub ends a group only at the revision its last member knew: someone added meanwhile (from another device of the
+/// account) keeps the group, the one who leaves is out of it all the same (hub `end_group`, spec 3.4).
+#[test]
+fn leaving_what_looks_empty_never_ends_a_group_someone_joined_meanwhile() {
+    let hub = several_devices();
+    let http = || Http::new(hub.url());
+    let mut p = people(&hub, 2);
+    let [b, c] = p.as_mut_slice() else { unreachable!() };
+    let name = username(random_u64() % 1_000_000_000);
+    let mut a1 = register(http(), &name, None);
+    let (id, _) = a1.create_group("PAIR", &[b.user_id().to_owned()]).unwrap();
+    let mut a2 = second_device(http(), &name, &a1);
+    a1.maintenance().unwrap();
+    take(b);
+    b.leave_group(&id).unwrap();
+    for a in [&mut a1, &mut a2] {
+        take(a);
+        a.fetch_stored_group(&id).unwrap();
+        assert_eq!(view(a, &id).members, [a.user_id().to_owned()], "alone in it");
+    }
+    a2.add_to_group(&id, &[c.user_id().to_owned()]).unwrap();
+    assert_eq!(view(&a1, &id).members.len(), 1, "the first device does not know yet");
+    a1.leave_group(&id).unwrap();
+    assert!(view(&a1, &id).left);
+    take(c);
+    assert_eq!((view(c, &id).left, view(c, &id).members), (false, vec![c.user_id().to_owned()]), "theirs now");
+}
+
+/// A group left on one device goes from the account's other devices too: ended, or with members left in it.
+#[test]
+fn a_group_left_on_one_device_goes_from_the_others() {
+    let hub = several_devices();
+    let http = || Http::new(hub.url());
+    let mut p = people(&hub, 1);
+    let b = &mut p[0];
+    let name = username(random_u64() % 1_000_000_000);
+    let mut a1 = register(http(), &name, None);
+    let (ended, _) = a1.create_group("ALONE", &[]).unwrap();
+    let (kept, _) = a1.create_group("PAIR", &[b.user_id().to_owned()]).unwrap();
+    a1.maintenance().unwrap();
+    let mut a2 = second_device(http(), &name, &a1);
+    take(&mut a2);
+    a2.maintenance().unwrap();
+    take(&mut a1); // it hears of the new device
+    for id in [&ended, &kept] {
+        a2.fetch_stored_group(id).unwrap();
+        assert!(!view(&a2, id).left);
+        a1.leave_group(id).unwrap();
+    }
+    a1.maintenance().unwrap();
+    let mut told = Vec::new();
+    for _ in 0..3 {
+        take(&mut a1); // what the storage's write queued for the other device goes
+        a1.maintenance().unwrap();
+        told.extend(take(&mut a2));
+        told.extend(a2.maintenance().unwrap());
+    }
+    for id in [&ended, &kept] {
+        assert!(view(&a2, id).left, "left on the other device too");
+        assert!(told.iter().any(|e| matches!(e, Event::GroupChanged { group } if group == id)), "the app is told");
+    }
 }
 
 /// The same photo sent to a group again reaches each member once; a member added since gets it (spec 3.2).
@@ -564,4 +688,49 @@ fn group_requests_name_no_account() {
     }
     assert!(groups >= 8, "made, fetched, changed, credentials: {groups}");
     assert_eq!(view(&a, &id).name, "GANG");
+}
+
+/// Yo's receipts (`set_receipts`): a Yo between two people is answered each time; a group's only until the session is
+/// answered, then not again for hours.
+#[test]
+fn group_yos_are_not_answered_each_time() {
+    let hub = TestHub::start();
+    let https: Vec<_> = (0..2).map(|_| Http::new(hub.url())).collect();
+    let base = random_u64() % 1_000_000_000;
+    let mut both: Vec<Client> =
+        https.iter().zip(0..).map(|(h, i)| register(h.clone(), &username(base + i * 7), None)).collect();
+    both.iter_mut().for_each(yo_core::set_receipts);
+    let [a, b] = &mut both[..] else { unreachable!() };
+    let delivered = || {
+        let sent = std::mem::take(&mut *https[1].sent.lock().unwrap());
+        sent.iter().filter(|(_, p, _)| p.starts_with("/v1/inbox/") && !p.starts_with("/v1/inbox/ack")).count()
+    };
+    let (id, _) = a.create_group("PAIR", &[b.user_id().to_owned()]).unwrap();
+    take(b);
+    b.accept_group(&id).unwrap();
+    take(a);
+    a.send_group(&id, Content::Yo).unwrap();
+    take(b);
+    b.pass_receipt_time_for_tests(15 * 60 * 1000);
+    take(b);
+    take(a);
+    delivered();
+    for _ in 0..3 {
+        a.send_group(&id, Content::Yo).unwrap();
+        assert_eq!(group_yos(&take(b)).len(), 1);
+        b.pass_receipt_time_for_tests(15 * 60 * 1000);
+        take(b);
+    }
+    assert_eq!(delivered(), 0, "in a group");
+    let name = b.user_id().to_owned();
+    a.send_yo(&name).unwrap();
+    take(b);
+    b.accept(a.user_id()).unwrap(); // a request gets no receipt
+    take(b);
+    delivered();
+    for _ in 0..3 {
+        a.send_yo(&name).unwrap();
+        take(b);
+    }
+    assert_eq!(delivered(), 3, "between two");
 }

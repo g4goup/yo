@@ -33,16 +33,22 @@ struct HeldMedia: View {
   @State private var pulled = 0.0
   @State private var width = 393.0
   @State private var player: AVPlayer?
+  /// The showing video has a sound track.
+  @State private var soundTrack = false
   /// The showing photo in full, read from its file (the list keeps only a small thumbnail).
   @State private var full: UIImage?
   /// The screen's frame (the picture fills it) and the zoom the held finger asks for.
   @State private var screen = CGRect.zero
   @State private var zoom = ProductHoldZoom(scale: 1, x: 0, y: 0)
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+  /// The app is in the background: a video waits, its sound given back to the other apps.
+  @State private var away = false
 
   private struct Run: Equatable {
     let round: Int
     let held: Bool
+    let away: Bool
     let ready: Bool
   }
 
@@ -125,6 +131,8 @@ struct HeldMedia: View {
                 .highPriorityGesture(TapGesture().onEnded {
                   muted.toggle()
                   player?.isMuted = muted
+                  // Muted while it runs, it keeps the audio until it ends: given back now, iOS would pause it.
+                  if ViewerAudio.takes(video: true, soundTrack: soundTrack, muted: muted) { ViewerSound.take() }
                 })
                 .accessibilityLabel(muted ? "Sound Off" : "Sound On")
                 .accessibilityAddTraits(.isButton)
@@ -159,11 +167,17 @@ struct HeldMedia: View {
     }
     .onChange(of: finger.point) { _, point in follow(point) }
     .task(id: round) { await load() }
-    .task(id: Run(round: round, held: held, ready: seconds != nil)) { await run() }
-    .onAppear { ViewerSound.open() }
+    .task(id: Run(round: round, held: held, away: away, ready: seconds != nil)) { await run() }
+    .onChange(of: scenePhase) { _, phase in
+      away = ViewerAudio.away(away, active: phase == .active, background: phase == .background)
+      guard away else { return }
+      // Here, not in the task: iOS suspends the app soon after.
+      player?.pause()
+      ViewerSound.giveBack()
+    }
     .onDisappear {
       player?.pause()
-      ViewerSound.close()
+      ViewerSound.giveBack()
     }
     .accessibilityAction(named: "Previous") { go(to: index - 1) }
     .accessibilityAction(named: "Next") { go(to: index + 1) }
@@ -234,6 +248,7 @@ struct HeldMedia: View {
     guard let video = current.video else {
       player = nil
       full = nil
+      ViewerSound.giveBack()  // music goes on while a photo shows (#69)
       if let file = current.file {
         full = await Task.detached(priority: .userInitiated) { Perf.timed("media.viewer.decode") { Self.fitted(file) } }.value
       }
@@ -247,8 +262,13 @@ struct HeldMedia: View {
     let player = Perf.timed("media.viewer.player") { AVPlayer(url: video) }
     player.isMuted = muted
     self.player = player
-    let length = (try? await AVURLAsset(url: video).load(.duration).seconds) ?? 0
+    soundTrack = false
+    let asset = AVURLAsset(url: video)
+    let length = (try? await asset.load(.duration).seconds) ?? 0
+    let sounds = (try? await asset.loadTracks(withMediaType: .audio))?.isEmpty == false
     guard !Task.isCancelled else { return }
+    soundTrack = sounds
+    if !ViewerAudio.takes(video: true, soundTrack: sounds, muted: muted) { ViewerSound.giveBack() }
     shows(current)
     // A video is 10 s at most (spec 3.2): a longer one, from a sender that ignores it, is cut there. The bar runs over
     // its real length, not the sender's word.
@@ -271,11 +291,16 @@ struct HeldMedia: View {
 
   private func run() async {
     guard let seconds else { return }
-    if held {
+    if held || (away && player != nil) {
       player?.pause()
       if let since { ran += Date.now.timeIntervalSince(since) }
       since = nil
       return
+    }
+    if ViewerAudio.takes(video: player != nil, soundTrack: soundTrack, muted: muted) {
+      // Before it plays, so its first moment is heard with the ringer switch on silent; again after the background.
+      await withCheckedContinuation { taken in ViewerSound.take { taken.resume() } }
+      guard !Task.isCancelled else { return }
     }
     since = .now
     player?.play()
@@ -341,29 +366,32 @@ struct ScreenshotProof<Content: View>: UIViewRepresentable {
   }
 }
 
-/// Videos play their sound as Stories do, the ringer switch on silent too: `.playback` while the viewer is open,
-/// `.ambient` again after. The camera's own session is left as it is.
+/// Videos play their sound as Stories do, the ringer switch on silent too: `.playback` while one is heard
+/// (`ViewerAudio`), which stops other apps' audio, `.ambient` again after, and theirs goes on. The camera's own session
+/// is left as it is.
 enum ViewerSound {
   private static let queue = DispatchQueue(label: "yo.viewer-sound", qos: .userInitiated)
   nonisolated(unsafe) private static var switched = false  // only on `queue`
 
-  static func open() {
+  static func take(_ done: @escaping @Sendable () -> Void = {}) {
     queue.async {
+      defer { done() }
       let session = AVAudioSession.sharedInstance()
       guard [.ambient, .soloAmbient].contains(session.category) else { return }
       do {
         try session.setCategory(.playback, mode: .moviePlayback)
-        try session.setActive(true)
         switched = true
+        try session.setActive(true)
       } catch { Diagnostics.record(error) }
     }
   }
 
-  static func close() {
+  static func giveBack() {
     queue.async {
       guard switched else { return }
       switched = false
       let session = AVAudioSession.sharedInstance()
+      guard session.category == .playback else { return }  // the camera's meanwhile
       try? session.setActive(false, options: .notifyOthersOnDeactivation)  // music stopped for the video goes on
       try? session.setCategory(.ambient)
     }

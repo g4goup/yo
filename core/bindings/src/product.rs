@@ -3,7 +3,7 @@
 use yo_ui::list::Kind;
 use yo_ui::{
     self as product, ActivityPlace, Direction, Language, LastActivity, NotificationTally, Outcome, Problem, Text,
-    WidgetFriend,
+    Undelivered, WidgetFriend,
 };
 
 #[uniffi::remote(Enum)]
@@ -25,6 +25,7 @@ pub enum Text {
     Sending,
     NotSent,
     NotSentRetry,
+    NotDelivered,
     WaitingToSend,
     ServerUnreachable,
     TooManyTries,
@@ -55,9 +56,11 @@ pub enum Text {
     ShareUnavailable,
     ShareAddFriend,
     VideoTooLong,
+    VideoUnreadable,
     NotOnYo,
     GroupEmpty,
     ConfirmNewKey,
+    ConfirmKey,
     Blocked,
     NeedsUpdate,
     AlreadyAdded,
@@ -108,6 +111,8 @@ pub enum Text {
     AccountBackup,
     Done,
     ShowOrSaveKey,
+    StorageFull,
+    StorageFullIPhone,
 }
 
 /// Why a user action did not happen: the one red banner's words (`product_problem_text`).
@@ -124,6 +129,7 @@ pub enum Problem {
     Waiting,
     WrongClock,
     Failed,
+    StorageFull,
 }
 
 #[uniffi::export]
@@ -147,8 +153,51 @@ pub fn product_problem_of(error: &crate::YoError) -> Problem {
         E::NotOnYo => Problem::NotOnYo,
         E::Blocked => Problem::Blocked,
         E::Clock => Problem::WrongClock,
+        // The database without room: "Full" (SQLITE_FULL), or its shared memory file could not grow (SQLITE_IOERR_SHMSIZE).
+        E::Save { message } if matches!(message.as_str(), "Full" | "Io/4874") => Problem::StorageFull,
         _ => Problem::Failed,
     }
+}
+
+/// What a message that did not go waits for: one state, said the same wherever it was sent from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ProductWait {
+    pub text: Text,
+    /// On a watch.
+    pub short: Text,
+    /// It is in the outbox and goes by itself then: never sent again. Else nothing was queued: who sent it keeps it
+    /// until then, or drops it.
+    pub queued: bool,
+}
+
+/// The errors of a send that mean "it waits", for every way to send; none for any other: that one failed.
+#[uniffi::export]
+pub fn product_wait_of(error: &crate::YoError) -> Option<ProductWait> {
+    use crate::YoError as E;
+    let wait = |text, short, queued| Some(ProductWait { text, short, queued });
+    match error {
+        E::Held => wait(Text::ConfirmNewKey, Text::ConfirmKey, true),
+        E::Unconfirmed => wait(Text::ConfirmNewKey, Text::ConfirmKey, false),
+        E::Outdated => wait(Text::NeedsUpdate, Text::NeedsUpdate, true),
+        _ => None,
+    }
+}
+
+/// `product_wait_of` for a photo or video in an app's own line, which goes on with it by itself: also what failed only for
+/// now (no connection, the hub busy or its limit, nothing saved; not an app too old). The same
+/// for a Yo the core did not queue and the app keeps to send again.
+#[uniffi::export]
+pub fn product_media_wait_of(error: &crate::YoError) -> Option<ProductWait> {
+    let too_old = matches!(error, crate::YoError::Refused { status: 426 });
+    let passing = !too_old && (crate::retry_later(error) || product_problem_of(error).passing());
+    let text = Text::WaitingToSend;
+    passing.then_some(ProductWait { text, short: text, queued: false }).or_else(|| product_wait_of(error))
+}
+
+/// In the outbox and gone by itself, nothing for anyone to do (`YoClient::send_waits`).
+#[uniffi::export]
+pub fn product_wait_to_send() -> ProductWait {
+    ProductWait { text: Text::WaitingToSend, short: Text::WaitingToSend, queued: true }
 }
 
 /// The same for a transport's own failure (no `YoError`): no answer at all, or an HTTP status.
@@ -197,6 +246,28 @@ pub struct LastActivity {
 pub struct WidgetFriend {
     pub id: String,
     pub name: String,
+}
+
+#[uniffi::remote(Record)]
+#[uniffi(name = "ProductUndelivered")]
+pub struct Undelivered {
+    pub title: String,
+    pub text: String,
+    pub as_request: String,
+    pub again: String,
+    pub cancel: String,
+}
+
+/// The question a tap on "Not Delivered" asks, the same words on both phones.
+#[uniffi::export]
+pub fn product_undelivered(name: String) -> Undelivered {
+    product::undelivered_question(&name)
+}
+
+/// How long the question's buttons do nothing after it came: a quick second tap was meant for the bar.
+#[uniffi::export]
+pub fn product_question_guard_ms() -> u64 {
+    product::QUESTION_GUARD_MS
 }
 
 #[uniffi::export]
@@ -297,16 +368,25 @@ pub fn product_notification_sounds(new: Vec<String>) -> Vec<bool> {
     product::notification_sounds(&new)
 }
 
-/// One conversation's notification for one fetch: "Yo from Leo", "5× Yo from Leo · 1 photo", "3× Yo in #CREW".
+/// One conversation's notification for its `yos`, so many of them photos and videos: "Yo from Leo",
+/// "5× Yo from Leo · 1 photo", "3× Yo in #CREW".
 #[uniffi::export]
 pub fn product_notification_conversation_line(
-    kinds: Vec<Kind>,
+    yos: u32,
+    photos: u32,
+    videos: u32,
     name: String,
     group: Option<String>,
     request: bool,
     lang: Language,
 ) -> String {
-    product::notification_conversation_line(NotificationTally::of(&kinds), &name, group.as_deref(), request, lang)
+    product::notification_conversation_line(
+        NotificationTally { yos, photos, videos },
+        &name,
+        group.as_deref(),
+        request,
+        lang,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -445,7 +525,6 @@ pub enum Check {
 
 fn keys(status: Option<SecurityStatus>) -> Option<Keys> {
     status.map(|s| Keys {
-        hub_signed: s.hub_signed,
         prekeys_at_hub: s.prekeys_at_hub,
         refill_pending: s.refill_pending,
         signed_prekey_days: s.signed_prekey_days,
@@ -454,7 +533,7 @@ fn keys(status: Option<SecurityStatus>) -> Option<Keys> {
     })
 }
 
-/// Signed by Yo, one-time keys, signed key, quantum-safe sessions.
+/// One-time keys, signed key, quantum-safe sessions.
 #[uniffi::export]
 pub fn product_key_checks(status: Option<SecurityStatus>) -> Vec<Check> {
     status::key_checks(keys(status)).to_vec()

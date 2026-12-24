@@ -271,6 +271,8 @@ struct App {
     pending: Vec<Value>,
     token: u64,
     learned: bool,
+    /// The friends were read once: an empty list means there are none.
+    listed: bool,
     /// A friend just added: the Yo the add sends, once the list has the bar.
     greet: Option<String>,
     refreshing: bool,
@@ -366,6 +368,7 @@ impl App {
             pending: vec![],
             token: 0,
             learned: false,
+            listed: false,
             greet: None,
             refreshing: false,
             refresh_again: false,
@@ -735,7 +738,7 @@ impl App {
                             ("disconnect", _) => "Disconnected".into(),
                             ("groups", Some("add")) => format!("Added {}", people(n)),
                             ("groups", Some("remove")) => format!("Removed {}", people(n)),
-                            ("groups", Some("create")) => "Group made".into(),
+                            ("groups", Some("create")) => "Group created".into(),
                             ("groups", Some("rename")) => "Renamed".into(),
                             ("groups", Some("leave")) => "Left the group".into(),
                             ("block", _) => "Blocked".into(),
@@ -752,6 +755,16 @@ impl App {
                     (Job::Diagnostics, result) => {
                         self.report("", result);
                         self.show_ping();
+                    }
+                    // It waits: said for what, never "Sent Yo!".
+                    (Job::Send(to, _), Ok(v)) if v["sent"] == false => {
+                        self.photos.remove(&to);
+                        let text = match v["waiting"].as_str() {
+                            Some("unconfirmed") => yo_ui::Text::ConfirmNewKey,
+                            Some("outdated") => yo_ui::Text::NeedsUpdate,
+                            _ => yo_ui::Text::WaitingToSend,
+                        };
+                        self.apply(Input::SendFailed { id: to, text: text.get(English).into() });
                     }
                     (Job::Send(to, path), Ok(_)) => {
                         let kind = if path.is_some() { Kind::Photo } else { Kind::Yo };
@@ -905,6 +918,7 @@ impl App {
 
     fn refresh(&mut self, items: Value) {
         let Value::Array(items) = items else { return };
+        self.listed = true;
         let mut friends = Vec::new();
         let mut names = Vec::new();
         self.items.clear();
@@ -1205,7 +1219,7 @@ impl App {
                         "connect" | "decline" => {
                             let parts: Vec<_> = input.split_whitespace().collect();
                             if parts.len() != 2 {
-                                self.status = "Enter: SERVICE CODE".into();
+                                self.status = "Enter the service and its code: IFTTT CODE".into();
                                 self.dialog = Some(dialog);
                                 return;
                             }
@@ -1329,7 +1343,7 @@ impl App {
             }
             Some(row @ (SettingsRow::Connect | SettingsRow::Decline)) => {
                 let verb = if row == SettingsRow::Connect { "connect" } else { "decline" };
-                self.prompt("SERVICE CODE", words(&[verb]));
+                self.prompt("Service and Code", words(&[verb]));
                 return;
             }
             Some(SettingsRow::Device(d)) => {
@@ -1826,7 +1840,7 @@ impl App {
                     Line::from(""),
                     Line::from("Save it now, e.g. in a password manager."),
                     Line::from("You need it to sign in on a new device."),
-                    Line::from("yo recovery show shows it again.").style(self.dim()),
+                    Line::from("It may not be shown again.").style(self.dim()),
                 ]);
                 self.card(f, body, "Recovery Key", lines)
             }
@@ -1837,12 +1851,12 @@ impl App {
                     Line::from(""),
                     Line::from("Paste the link the new device shows (yo signin --link).").style(self.dim()),
                 ];
-                self.section(f, body, "Link a New Device", lines)
+                self.section(f, body, "Add Device", lines)
             }
             Screen::LinkConfirm => self.section(
                 f,
                 body,
-                "Link a New Device",
+                "Add Device",
                 vec![Line::from(vec![
                     Span::raw("Give the new device access to your account?  "),
                     Span::styled("y", self.fg(KEY).add_modifier(Modifier::BOLD)),
@@ -2082,7 +2096,7 @@ impl App {
         lines.push(Line::from(""));
         lines.push(if self.confirm_rotate {
             Line::from(vec![
-                Span::raw("A new key replaces the old one; the old key and any passkey stop working.  "),
+                Span::raw("Your old key stops working, and a passkey may too.  "),
                 Span::styled("y", self.fg(KEY).add_modifier(Modifier::BOLD)),
                 Span::styled(" continue", self.dim()),
             ])
@@ -2165,7 +2179,7 @@ impl App {
             self.hits.borrow_mut().push((rect, Hit::AddBar));
             y += height;
         }
-        if self.snapshot.rows.is_empty() && y + 2 <= area.y + area.height {
+        if self.listed && self.snapshot.rows.is_empty() && y + 2 <= area.y + area.height {
             let hint = Line::from("No friends yet. Press a to add one (try PING).").style(self.dim());
             f.render_widget(Paragraph::new(hint).alignment(Alignment::Center), Rect { y: y + 1, height: 1, ..area });
         }
@@ -2853,7 +2867,7 @@ mod tests {
             .position(|row| matches!(row, SettingsRow::Item(item) if item.id == "link_device"))
             .unwrap();
         let rows = screen(&app, 40, 12);
-        assert!(rows.iter().any(|r| r.contains("▶ Link a New Device")));
+        assert!(rows.iter().any(|r| r.contains("▶ Add Device")));
         assert!(app.hits.borrow().iter().any(|(_, h)| matches!(h, Hit::Setting(i) if *i == app.selected)));
         app.help = true;
         let rows = screen(&app, 40, 12);
@@ -2936,6 +2950,35 @@ mod tests {
         }
         assert!(matches!(row_text(&list.snapshot().rows[0], 40, None),
             BarText::Split(lead, name) if lead == "2× Yo from" && name == "/PING"));
+    }
+
+    #[test]
+    fn no_friends_is_said_only_once_the_list_was_read() {
+        let mut app = App::new(&Config::parse(&[]).unwrap().0, channel().0);
+        app.screen = Screen::Main;
+        let says = |app: &App| screen(app, 80, 24).join("").contains("No friends yet");
+        assert!(!says(&app), "not known yet");
+        app.refresh(json!([{"target":"f1","kind":"friend","name":"bravo"}]));
+        assert!(!says(&app));
+        app.refresh(json!([]));
+        assert!(says(&app));
+    }
+
+    #[test]
+    fn a_yo_that_waits_is_not_told_as_sent() {
+        let mut app = App::new(&Config::parse(&[]).unwrap().0, channel().0);
+        app.screen = Screen::Main;
+        app.refresh(json!([{"target":"f1","kind":"friend","name":"bravo"}]));
+        for (answer, says) in [
+            (json!({"sent": false, "waiting": "unconfirmed"}), "Confirm New Key"),
+            (json!({"sent": false, "waiting": "outdated"}), "Needs Update"),
+            (json!({"sent": false, "waiting": "offline"}), "Waiting to Send"),
+            (json!({"sent": true}), "Sent Yo"),
+        ] {
+            app.jobs = 1;
+            app.message(Msg::Done(Job::Send("f1".into(), None), Ok(answer)), &[]);
+            assert_eq!(app.snapshot.rows[0].title, says);
+        }
     }
 
     #[test]

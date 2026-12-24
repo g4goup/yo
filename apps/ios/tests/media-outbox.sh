@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# The app's line of photos and videos (MediaOutbox in Media.swift) on Linux: two photos to a friend whose key changed are
+# told as that, not as sent or failed, and go once each when it is confirmed. The disk, the core and the app are stubbed.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+app="$here/../YoApp/Sources/YoApp"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+swiftc -module-cache-path "$tmp/modules" -swift-version 6 -emit-library -emit-module -module-name YoCore "$here/WaitsCore.swift" -o "$tmp/libYoCore.so"
+python3 -I - "$app/Media/Media.swift" "$tmp/outbox.swift" <<'PY'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+start, end = source.index('struct StoredMedia:'), source.index('/// Received media, kept until seen once.')
+Path(sys.argv[2]).write_text('import Foundation\nimport Observation\nimport YoCore\n' + source[start:end])
+PY
+cat > "$tmp/stubs.swift" <<'SWIFT'
+import Foundation
+import YoCore
+
+struct YoMedia: Sendable { let id, key, sha256: Data; let size: UInt32; let width, height: UInt16 }
+func sealMedia(plain: Data, width: UInt16, height: UInt16) throws -> (media: YoMedia, ciphertext: Data) {
+  (YoMedia(id: plain, key: Data(), sha256: Data(), size: 1, width: width, height: height), plain)
+}
+enum MessageKind { case photo(media: YoMedia), video(media: YoMedia, durationMs: UInt32) }
+struct YoEvent: Sendable {}
+struct YoContact: Sendable { let user: String; var handles: [String] = [] }
+func sendTarget(to: String) -> String { to }
+final class YoClient: @unchecked Sendable {
+  /// What the core does with a photo (its bytes): its upload, its Yo.
+  nonisolated(unsafe) var uploads: (String) throws -> Void = { _ in }
+  nonisolated(unsafe) var sends: (String) throws -> Void = { _ in }
+  nonisolated(unsafe) var asked: [String] = []
+  func userId() -> String { "me" }
+  func contact(user: String) throws -> YoContact? { YoContact(user: user) }
+  func groups() throws -> [(id: String, left: Bool)] { [] }
+  func uploadMediaTo(target: String, media: YoMedia, ciphertext: Data) throws -> [YoEvent] {
+    try uploads(String(decoding: media.id, as: UTF8.self))
+    return []
+  }
+  func send(target: String, kind: MessageKind) throws -> [YoEvent] {
+    guard case .photo(let media) = kind else { return [] }
+    let photo = String(decoding: media.id, as: UTF8.self)
+    asked.append(photo)
+    try sends(photo)
+    return []
+  }
+}
+@MainActor final class AccountStore {
+  var client: YoClient?
+  func replaced(_ client: YoClient) {}
+}
+enum Hub { static func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T { try await Task.detached(operation: work).value } }
+enum HubTransport { static let unsupported = false }
+struct MediaFile: Sendable {
+  enum Kind: String, Codable { case photo, video }
+  let kind: Kind, data: Data, width: Int, height: Int, durationMs: UInt32
+}
+let folder = FileManager.default.temporaryDirectory.appendingPathComponent("media-outbox-\(UUID().uuidString)")
+enum MediaStorage {
+  enum Protection { case completeFileProtectionUntilFirstUserAuthentication }
+  static func directory(_ name: String) -> URL {
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder
+  }
+  static func write(_ data: Data, to url: URL, _: Protection) async -> Bool { (try? data.write(to: url)) != nil }
+  static func quarantine(_: URL) -> Bool { false }
+}
+/// Set on the main queue: on Linux the main actor need not be on the thread `Thread.isMainThread` means.
+let onMain = DispatchSpecificKey<Bool>()
+enum ManifestSeal {
+  enum Opened { case json(Data, legacy: Bool), notNow, unreadable }
+  /// As the app's: read off the main thread only, which has it once it was read.
+  nonisolated(unsafe) static var read = false
+  static func key() throws { if DispatchQueue.getSpecific(key: onMain) == nil { read = true } }
+  static func seal(_ json: Data) -> Data? {
+    try? key()
+    return read ? json : nil
+  }
+  static func open(_ data: Data, of: URL) -> Opened { .json(data, legacy: false) }
+  static func write(_ data: Data, to file: URL) -> Bool { (try? data.write(to: file)) != nil }
+}
+enum Diagnostics { static func recordUnreported(_: Error, place: String) {} }
+enum ProductProblem: Equatable { case failed, notSent, noConnection, tooManyTries, serverUnreachable, waiting }
+@MainActor final class Problems {
+  static let shared = Problems()
+  var told: [ProductProblem] = []
+  func report(_ problem: ProductProblem, retry: (@MainActor () -> Void)? = nil) { told.append(problem) }
+  func resolve(_ problem: ProductProblem) { told.removeAll { $0 == problem } }
+  nonisolated static func problem(of error: Error) -> ProductProblem {
+    switch error as? YoError {
+    case .Network: .noConnection
+    case .Refused(429): .tooManyTries
+    case .Refused(503): .serverUnreachable
+    default: .failed
+    }
+  }
+}
+@MainActor enum LeaveGroup { static func mediaOver(_: YoError, to: String, left: () async -> Bool) async -> Bool { false } }
+enum Username { static func skeleton(_ name: String) -> String { name } }
+enum ContactPages {
+  static func contact(_: YoClient, where: (YoContact) -> Bool) throws -> YoContact? { nil }
+  static func forEvents(_: [YoEvent], excluding: [String], client: YoClient) throws -> [YoContact] { [] }
+}
+SWIFT
+cat > "$tmp/main.swift" <<'SWIFT'
+import Foundation
+import YoCore
+
+func check(_ ok: Bool, _ what: String, line: Int = #line) {
+  guard ok else { print("FAILED line \(line): \(what)"); exit(1) }
+}
+defer { try? FileManager.default.removeItem(at: folder) }
+
+let client = YoClient(), accounts = AccountStore()
+accounts.client = client
+var bar: [String] = []
+@MainActor func line() -> MediaOutbox {
+  let outbox = MediaOutbox()
+  outbox.waits = { _, words in bar.append(words) }
+  outbox.wentLater = { _, _ in bar.append("sent") }
+  return outbox
+}
+@MainActor func photo(_ name: String) -> MediaFile { MediaFile(kind: .photo, data: Data(name.utf8), width: 1, height: 1, durationMs: 0) }
+@MainActor func camera(_ name: String, _ outbox: MediaOutbox) async -> SendEnd {
+  await outbox.sendOnce(photo(name), to: "a", from: client, accounts: accounts, at: .now)
+}
+@MainActor func until(_ what: String, _ done: () -> Bool) async {
+  for _ in 0..<500 where !done() { try? await Task.sleep(for: .milliseconds(10)) }
+  check(done(), "\(what): \(bar) \(client.asked)")
+}
+
+DispatchQueue.main.setSpecific(key: onMain, value: true)
+// Signed in just now: the key is not read yet, and the first photo goes all the same.
+var outbox = line()
+try? await Task.sleep(for: .milliseconds(100))
+ManifestSeal.read = false
+let first = await camera("0", outbox)
+check(first == .sent && client.asked == ["0"], "the first photo after a sign-in: \(first)")
+client.asked = []
+
+// From the camera, their key changed: the first is in the core's outbox, the second waits here, the third behind it.
+nonisolated(unsafe) var confirmed = false
+client.sends = { if !confirmed { throw $0 == "1" ? YoError.Held : YoError.Unconfirmed } }
+outbox = line()
+let ends = [await camera("1", outbox), await camera("2", outbox), await camera("3", outbox)]
+check(ends == Array(repeating: .says("confirmNewKey"), count: 3), "said as it is: \(ends)")
+check(outbox.waiting == 2 && outbox.unsentTo.isEmpty && Problems.shared.told.isEmpty, "nothing failed")
+check(client.asked == ["1", "2"], "the third does not pass it: \(client.asked)")
+// Confirmed (`Verification.resume`): both go, without a tap; the first is the core's, never sent again.
+confirmed = true
+outbox.retryNow()
+await until("both went") { outbox.waiting == 0 }
+check(client.asked == ["1", "2", "2", "3"] && bar == ["sent", "sent"], "once each: \(client.asked) \(bar)")
+
+// Shared (nobody waits for its end): its bar says it once, however often it is looked at.
+(bar, client.asked, confirmed) = ([], [], false)
+check(await outbox.send(photo("s"), to: "a", from: client, accounts: accounts), "in line")
+await until("told") { bar == ["confirmNewKey"] }
+outbox.retryNow()
+await until("looked at again") { client.asked.count == 2 }
+try? await Task.sleep(for: .milliseconds(50))
+check(bar == ["confirmNewKey"], "once: \(bar)")
+confirmed = true
+outbox.retryNow()
+await until("went") { bar == ["confirmNewKey", "sent"] }
+
+// Their app too old, said by the upload: nothing is in the core's outbox, so it stays here instead of being gone.
+nonisolated(unsafe) var updated = false
+(client.asked, client.sends) = ([], { _ in })
+client.uploads = { _ in if !updated { throw YoError.Outdated } }
+check(await camera("o", outbox) == .says("needsUpdate") && outbox.waiting == 1 && client.asked.isEmpty, "kept")
+updated = true
+outbox.retryNow()
+await until("went") { outbox.waiting == 0 && client.asked == ["o"] }
+// By its Yo: the core has it.
+client.sends = { _ in throw YoError.Outdated }
+check(await camera("q", outbox) == .says("needsUpdate") && outbox.waiting == 0, "the core's")
+
+// Confirmed, but then no connection: it does not wait for a key any more, and says so; one behind it waits with it.
+client.uploads = { _ in }
+client.sends = { _ in throw YoError.Unconfirmed }
+check(await camera("c", outbox) == .says("confirmNewKey"), "waits")
+client.sends = { _ in throw YoError.Network }
+(client.asked, bar) = ([], [])
+outbox.retryNow()
+await until("tried again") { client.asked == ["c"] && Problems.shared.told == [.waiting] }
+check(bar == ["waitingToSend"], "for what it waits now: \(bar)")
+check(await camera("d", outbox) == .says("waitingToSend"), "behind it")
+client.sends = { _ in }
+outbox.retryNow()
+await until("both went") { outbox.waiting == 0 }
+Problems.shared.told = []
+
+// No connection: it waits, never "Not Sent", however often it is tried, and goes as a network comes.
+nonisolated(unsafe) var tried = 0
+client.uploads = { _ in tried += 1; throw YoError.Network }
+bar = []
+check(await camera("n", outbox) == .says("waitingToSend"), "no connection")
+for tries in 2...(2 * Backoff.uploadTries) {
+  outbox.connected()
+  await until("try \(tries)") { tried == tries && Problems.shared.told.count == tries }
+}
+check(outbox.waiting == 1 && outbox.unsentTo.isEmpty && bar.isEmpty, "still waits: \(outbox.unsentTo) \(bar)")
+client.uploads = { _ in }
+outbox.connected()
+await until("went as a network came") { outbox.waiting == 0 && bar == ["sent"] }
+
+check(!Problems.shared.told.contains(.waiting), "its banner goes with it")
+
+// Only the hub's word, no new network: tried again, but not over and over.
+(tried, client.uploads) = (0, { _ in tried += 1; throw YoError.Network })
+check(await camera("b", outbox) == .says("waitingToSend"), "no connection")
+for _ in 0..<30 {
+  outbox.connected(sure: false)
+  try? await Task.sleep(for: .milliseconds(20))
+}
+check((2..<Backoff.uploadTries).contains(tried) && outbox.unsentTo.isEmpty, "bounded: \(tried)")
+client.uploads = { _ in }
+outbox.connected()
+await until("went") { outbox.waiting == 0 }
+
+// Yo ended while it waited: found at the next start it goes, and its bar says so, though nothing was told before.
+client.uploads = { _ in throw YoError.Network }
+check(await camera("r", outbox) == .says("waitingToSend"), "no connection, then Yo ends")
+bar = []
+client.uploads = { _ in }
+outbox = line()
+try? await Task.sleep(for: .milliseconds(100))
+outbox.flush(accounts: accounts)
+await until("told after a start") { outbox.waiting == 0 && bar == ["sent"] }
+
+// A network comes while a try is still on the one before, its first or a later one, the upload or the Yo: that try's end
+// says nothing, and it goes again at once, not after its wait.
+for (yo, before) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+  let over = DispatchSemaphore(value: 0)
+  let answer: (String) throws -> Void = { _ in
+    tried += 1
+    if tried <= before { throw YoError.Network }
+    if tried == before + 1 {
+      over.wait()
+      throw YoError.Network
+    }
+  }
+  (tried, bar, client.uploads, client.sends) = (0, [], yo ? { _ in } : answer, yo ? answer : { _ in })
+  let shown = Task { await camera("w", outbox) }
+  if before > 0 {
+    check(await shown.value == .says("waitingToSend"), "no connection at first")
+    outbox.connected()
+  }
+  await until("on its way") { tried == before + 1 }
+  outbox.connected()
+  over.signal()
+  await until("went on the new network, a Yo \(yo), \(before) before") { outbox.waiting == 0 && tried == before + 2 }
+  check(before > 0 ? bar == ["sent"] : await shown.value == .sent && bar.isEmpty, "said: \(bar)")
+}
+(client.uploads, client.sends) = ({ _ in }, { _ in })
+Problems.shared.told = []
+
+// A hub that only answers errors: it waits up to the last try, over a restart, then for a tap.
+client.uploads = { _ in tried += 1; throw YoError.Refused(status: 503) }
+(bar, Problems.shared.told) = ([], [])
+check(await camera("e", outbox) == .says("waitingToSend") && outbox.unsentTo.isEmpty, "the hub is busy")
+let index = folder.appending(path: "outbox.json")
+@MainActor func startedAgain(busy: Int) async throws -> MediaOutbox {
+  var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [[String: Any]]
+  (saved[0]["busy"], saved[0]["next"]) = (busy, 0)
+  try JSONSerialization.data(withJSONObject: saved).write(to: index)
+  let outbox = line()
+  try await Task.sleep(for: .milliseconds(100))
+  outbox.flush(accounts: accounts)
+  return outbox
+}
+tried = 0
+outbox = try await startedAgain(busy: Backoff.uploadTries - 2)
+await until("the last but one") { bar == ["waitingToSend"] && tried == 1 }
+check(outbox.unsentTo.isEmpty, "tried again by itself")
+outbox = try await startedAgain(busy: Backoff.uploadTries - 1)
+await until("the last") { outbox.unsentTo == ["a"] && tried == 2 }
+outbox.connected()
+outbox.flush(accounts: accounts)
+try? await Task.sleep(for: .milliseconds(100))
+check(tried == 2 && bar == ["waitingToSend"], "waits for the tap: \(tried) \(bar)")
+client.uploads = { _ in }
+outbox.retryNow(to: "a")
+await until("the tap sent it") { outbox.waiting == 0 && outbox.unsentTo.isEmpty && bar == ["waitingToSend", "sent"] }
+
+// Past the hub's limit (429): it waits for the hub, also one that met no connection before, and says it once.
+client.uploads = { _ in throw YoError.Network }
+check(await camera("l", outbox) == .says("waitingToSend") && outbox.unsentTo.isEmpty, "no connection first")
+client.uploads = { _ in throw YoError.Refused(status: 429) }
+Problems.shared.told = []
+bar = []
+outbox.retryNow()
+await until("limited") { Problems.shared.told == [.tooManyTries] }
+check(outbox.unsentTo.isEmpty && bar.isEmpty, "waits: \(outbox.unsentTo) \(bar)")
+check(await camera("m", outbox) == .says("waitingToSend") && outbox.unsentTo.isEmpty, "from the camera")
+client.uploads = { _ in }
+outbox.retryNow()
+await until("went after the limit") { outbox.waiting == 0 && bar == ["sent", "sent"] }
+Problems.shared.told = []
+
+// Failures stay failures.
+client.sends = { _ in throw YoError.Refused(status: 400) }
+check(await camera("f", outbox) == .not && Problems.shared.told == [.notSent] && outbox.unsentTo == ["a"], "not sent")
+
+// Kept by the build before as "Not Sent" after its last try without a network: it goes by itself after the update, and its
+// bar says so; one the hub refused still waits for the tap.
+@MainActor func fromBefore(tries: Int) async throws -> MediaOutbox {
+  var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [[String: Any]]
+  check(saved[0]["failed"] as? Bool == true && saved[0]["missed"] as? Bool == true, "refused")
+  saved[0]["tries"] = tries
+  try JSONSerialization.data(withJSONObject: saved).write(to: index)
+  let outbox = line()
+  try await Task.sleep(for: .milliseconds(100))
+  outbox.flush(accounts: accounts)
+  outbox.connected()
+  return outbox
+}
+(client.asked, client.sends, bar) = ([], { _ in }, [])
+outbox = try await fromBefore(tries: 0)
+try? await Task.sleep(for: .milliseconds(100))
+check(outbox.unsentTo == ["a"] && client.asked.isEmpty, "a refusal waits for the tap")
+outbox = try await fromBefore(tries: 8)
+await until("the old one went") { client.asked == ["f"] && outbox.waiting == 0 && outbox.unsentTo.isEmpty && bar == ["sent"] }
+print("media-outbox: ok")
+SWIFT
+swiftc -module-cache-path "$tmp/modules" -swift-version 6 -I "$tmp" -L "$tmp" -lYoCore \
+  "$app/Shared/Waits.swift" "$app/Shared/Backoff.swift" "$tmp/outbox.swift" "$tmp/stubs.swift" "$tmp/main.swift" -o "$tmp/check"
+LD_LIBRARY_PATH="$tmp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$tmp/check"

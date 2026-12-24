@@ -33,12 +33,17 @@ import YoCore
     return vault == true ? .dryRun : .notShown
   }
 
-  static func check() async -> Bool {
-    if asked, let on { return on }
+  /// What the hub says it offers this build (`/.well-known/yo-hub`), asked now.
+  private static var request: URLRequest {
     var request = URLRequest(url: Hub.url.appending(path: ".well-known/yo-hub"), timeoutInterval: 8)
     request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
     // The build: the hub shows the vault only from its first one (`vault_min_build`).
     request.setValue(AppUpdate.wire, forHTTPHeaderField: "Yo-App")
+    return request
+  }
+
+  static func check() async -> Bool {
+    if asked, let on { return on }
     if let (data, response) = try? await HubTransport.publicData(for: request),
        let status = (response as? HTTPURLResponse)?.statusCode {
       if status == 200, let features = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -134,6 +139,7 @@ extension AccountStore {
 
   func removeDevice(_ number: UInt8) async throws {
     guard let client else { throw AccountError.hub(.State) }
+    defer { devicesChanged() }  // also with the answer lost: it may be gone
     try await Hub.run { try client.removeDevice(number: number) }
   }
 
@@ -147,15 +153,36 @@ extension AccountStore {
   func waysBack() async -> WaysBack? {
     guard let client else { return nil }
     let cloud = FileManager.default.ubiquityIdentityToken != nil
+    let own = await keychainOpens()
+    let door = ownDoor
+    let aside = account.flatMap { SyncedAccount.doorAside($0.userID) }
     return try? await Hub.run { () -> WaysBack? in
       guard client.hasVault() else { return nil }
-      return WaysBack(client.vaultDoors(), client.backupStatus(cloudSignedIn: cloud))
+      let status = client.backupStatus(cloudSignedIn: cloud && own)
+      var devices: Int?
+      if case .onlyThisDevice = status { devices = try? client.ownDevices().count }
+      return WaysBack(client.vaultDoors(), status,
+        ownDoor: [door, aside].contains { $0.map { client.keychainDoorCurrent(secret: $0) } ?? false }, devices: devices)
     }
   }
 
-  func approveLink(_ offer: YoLinkOffer) async throws {
+  /// The keychain door's secret in this iPhone's iCloud Keychain item.
+  private var ownDoor: Data? {
+    account.flatMap { SyncedAccount.load($0.userID) }.flatMap { syncedItemDoor(item: $0) }
+  }
+
+  /// This iPhone's own iCloud Keychain has the account and opens it: "On" in Security. A door
+  /// another device renewed since opens nothing any more, nor does the account key alone once the vault holds.
+  func keychainOpens() async -> Bool {
+    guard let client, keychainRecoveryActive else { return false }
+    let door = ownDoor
+    return (try? await Hub.run { door.map { client.keychainDoorCurrent(secret: $0) } ?? !client.vaultEnforced() }) ?? false
+  }
+
+  func approveLink(_ offer: YoLinkOffer) async throws -> YoClient {
     guard let client else { throw AccountError.hub(.State) }
     try await Hub.run { try client.linkApprove(offer: offer) }
+    return client
   }
 }
 
@@ -168,13 +195,11 @@ struct DevicesPage: View {
   @State private var removing: OwnDevice?
   @State private var scanning = false
   @State private var problem: String?
-  @State private var ways: WaysBack?
   @State private var naming = false
   @State private var newName = ""
 
   var body: some View {
     Form {
-      if let ways { WaysBackSection(ways: ways) }
       Section {
         Button { scanning = true } label: {
           ChevronRow {
@@ -204,7 +229,7 @@ struct DevicesPage: View {
             if device.number != mine {
               Button(tr("Remove"), role: .destructive) { removing = device }
                 .buttonStyle(.borderless)
-            } else if ways != nil {
+            } else if accounts.hasVault {  // the vault keeps the name
               Button(tr("Rename")) {
                 newName = device.given ?? ""
                 naming = true
@@ -249,7 +274,6 @@ struct DevicesPage: View {
 
   private func load() async {
     do { (devices, mine) = try await accounts.ownDevicesAndMine() } catch { problem = Problems.words(for: error) }
-    ways = await accounts.waysBack()
   }
 
   private func rename() async {
@@ -263,8 +287,12 @@ struct DevicesPage: View {
 
   private func remove(_ device: OwnDevice) async {
     do {
-      try await accounts.removeDevice(device.number)
-      withAnimation { devices.removeAll { $0.number == device.number } }
+      let now = try await deviceRemoved(
+        device.number, remove: { try await accounts.removeDevice(device.number) },
+        reload: { try await accounts.ownDevicesAndMine() }, numbers: { $0.devices.map(\.number) })
+      withAnimation {
+        if let now { (devices, mine) = now } else { devices.removeAll { $0.number == device.number } }
+      }
     } catch {
       problem = Problems.words(for: error)
     }
@@ -443,15 +471,12 @@ struct LinkConfirmSheet: View {
     problem = nil
     defer { busy = false }
     do {
-      try await accounts.approveLink(offer)
-      // The bar on the list says so at once (the core tells of the new device only at its next roster).
-      withAnimation(.smooth) { inbox.deviceLinked = true }
+      let client = try await accounts.approveLink(offer)
+      inbox.deviceApproved(client, accounts: accounts)
       linked()
-    } catch YoError.Refused(let status) where status == 404 {
-      problem = tr("This code expired. Make a new one on the new device.")
-      dead = true
-    } catch YoError.Refused(let status) where status == 409 {
-      problem = tr("This code was already used. Make a new one on the new device.")
+    } catch YoError.Refused(let status) where status == 404 || status == 409 {
+      // The hub forgets a used code once the new device took its answer: a 404 from then on, as an expired one.
+      problem = tr("This code expired or was already used. Make a new one on the new device.")
       dead = true
     } catch {
       problem = Problems.words(for: error)
@@ -539,6 +564,8 @@ struct LinkThisDevicePage: View {
   @State private var pick: UInt8?
   @State private var busy = false
   @State private var problem: String?
+  /// Counted by Try Again: the page's one task, so closing it ends the try under way whichever it is.
+  @State private var attempt = 0
 
   var body: some View {
     NavigationStack {
@@ -553,12 +580,15 @@ struct LinkThisDevicePage: View {
       .scrollBounceBehavior(.basedOnSize)
       .background(Color.amethyst.ignoresSafeArea())
       .toolbar {
-        ToolbarItem(placement: .topBarLeading) { Button(role: .close) { close() } }
+        // Not while it registers (as Android): what is under way at the hub cannot be taken back.
+        if phase != .linking, !busy {
+          ToolbarItem(placement: .topBarLeading) { Button(role: .close) { cancel() } }
+        }
       }
     }
     .foregroundStyle(.white)
     .preferredColorScheme(.dark)
-    .task { await run() }
+    .task(id: attempt) { await run() }
   }
 
   @ViewBuilder private var content: some View {
@@ -598,8 +628,8 @@ struct LinkThisDevicePage: View {
       Text("Linking…").font(.yo(28))
       Text("Getting your account from your other device.").font(.subheadline).opacity(0.85)
     case .replace(let devices):
-      Text("16 Devices").font(.yo(28))
-      Text("Your account has the most devices it can have. Choose one to remove; it gets signed out.")
+      Text("\(devices.count) Devices").font(.yo(28))
+      Text(DeviceLimit.choose(devices.count))
         .font(.subheadline)
         .multilineTextAlignment(.center)
         .opacity(0.85)
@@ -610,7 +640,8 @@ struct LinkThisDevicePage: View {
               Label {
                 VStack(alignment: .leading, spacing: 2) {
                   Text(device.name).foregroundStyle(.black)
-                  Text(device.lastSeenText).font(.footnote).foregroundStyle(.secondary)
+                  // Not `.secondary`: on this page that is a white one.
+                  Text(device.lastSeenText).font(.footnote).foregroundStyle(.black.opacity(0.6))
                 }
               } icon: {
                 Image(systemName: device.symbol)
@@ -632,11 +663,16 @@ struct LinkThisDevicePage: View {
     case .failed(let text):
       Text("Link This Device").font(.yo(28))
       Note(text)
-      PrimaryButton("Try Again") { Task { await run() } }
+      PrimaryButton("Try Again") { attempt += 1 }
     }
   }
 
   private func run() async {
+    // Try Again after a lost answer: the same registration goes on (as Android), no second device.
+    if let linked {
+      phase = .linking
+      return await register(linked, replace: nil)
+    }
     phase = .starting
     showCode = false
     let transport = Hub.transport
@@ -653,6 +689,7 @@ struct LinkThisDevicePage: View {
     while !Task.isCancelled, Date.now < until {
       do {
         if let got = try await Hub.run(reportErrors: false, { try linkWait(transport: transport, request: opened, waitS: 25) }) {
+          guard !Task.isCancelled else { return }  // closed meanwhile
           linked = got
           phase = .linking
           await register(got, replace: nil)
@@ -667,6 +704,12 @@ struct LinkThisDevicePage: View {
     if !Task.isCancelled { phase = .failed("The code expired. Make a new one.") }
   }
 
+  /// Its registration, saved if its answer was lost, goes too, and its device at the hub if it got there.
+  private func cancel() {
+    if linked != nil { accounts.cancelRegistration() }
+    close()
+  }
+
   private func register(_ got: YoLinked, replace: UInt8?) async {
     do {
       try await accounts.link(got, replace: replace)
@@ -675,7 +718,7 @@ struct LinkThisDevicePage: View {
       if got.vault != nil {
         // Vault linking cannot pass a replacement slot; free one on the other device first.
         linked = nil
-        phase = .failed("Your account has 16 devices. Remove one on your other device in Yodentity › Devices, then try again.")
+        phase = .failed(tr(DeviceLimit.text(devices.count)))
       } else {
         pick = nil
         phase = .replace(devices.map(OwnDevice.init))
@@ -699,56 +742,24 @@ struct LinkThisDevicePage: View {
 
 // settings-l10n: on
 
-/// The ways back into the account (Oy spec 2.6), as the page shows them: each door's state and the nudge.
+/// What Security tells of the ways back into the account (Oy spec 2.6) beside its own rows: another device's cloud copy
+/// and the nudge.
 struct WaysBack: Sendable, Equatable {
-  enum Nudge: Sendable { case none, secondWay, onlyThisDevice }
-  let recoveryKey: String
-  let passkey: String
-  let keychain: String
+  enum Nudge: Sendable { case none, secondWay, onlyLinkedDevices, onlyThisDevice }
+  /// Another device's cloud copy: the vault does not say whose (an Android's Google backup), nor whether it ever got
+  /// there, only whether it was used.
+  let cloud: String?
   let nudge: Nudge
 
-  init(_ doors: [YoVaultDoor], _ status: YoBackupStatus) {
+  /// `devices`: the account's; nil: not known (offline), and none is said to be the only one.
+  init(_ doors: [YoVaultDoor], _ status: YoBackupStatus, ownDoor: Bool, devices: Int?) {
     let door = { (kind: UInt8) in doors.first { $0.kind == kind } }
-    let passkeyCount = doors.filter { $0.kind == 2 }.count
-    recoveryKey = door(1).map { $0.confirmed ? trKey("Saved") : trKey("Not confirmed") } ?? trKey("Off")
-    passkey = passkeyCount == 0 ? trKey("Off") : "\(passkeyCount)"
-    keychain = door(3).map { $0.confirmed ? trKey("Used") : trKey("On") } ?? trKey("Off")
+    cloud = ownDoor ? nil : door(3).map { $0.confirmed ? trKey("Used") : trKey("Not confirmed") }
     nudge =
       switch status {
       case .keychainOnly: .secondWay
-      case .onlyThisDevice: .onlyThisDevice
+      case .onlyThisDevice: devices == 1 ? .onlyThisDevice : .onlyLinkedDevices
       default: .none
       }
-  }
-}
-
-/// Settings › Devices, "Ways Back": the doors into the account's vault (Oy spec 2.6) and what to add.
-struct WaysBackSection: View {
-  let ways: WaysBack
-
-  var body: some View {
-    Section {
-      row("key.fill", tr("Recovery Key"), tr(ways.recoveryKey))
-      row("person.badge.key.fill", tr("Passkeys"), tr(ways.passkey))
-      row("key.icloud.fill", tr("iCloud Keychain"), tr(ways.keychain))
-    } header: {
-      Text(tr("Ways Back"))
-    } footer: {
-      switch ways.nudge {
-      case .none: EmptyView()
-      case .secondWay: Text(tr("Add a second way back: save your recovery key or add a passkey."))
-      case .onlyThisDevice:
-        Text(tr("Only this device can get into your account. Save your recovery key or add a passkey now."))
-          .foregroundStyle(.red)
-      }
-    }
-  }
-
-  private func row(_ symbol: String, _ title: String, _ value: String) -> some View {
-    LabeledContent {
-      Text(value).foregroundStyle(.secondary)
-    } label: {
-      Label(title, systemImage: symbol).labelStyle(Tile(.amethyst))
-    }
   }
 }

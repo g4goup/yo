@@ -17,7 +17,7 @@
     <string name="connect_allow">Allow</string>
     <string name="ui_invite">Invite</string>
     <string name="ui_members">Members</string>
-    <string name="group_member_limit">Members · %1$d of 20</string>
+    <string name="group_member_limit">Members · %1$d of %2$d</string>
     <string name="find_group_friends">Find Friends</string>
     <string name="ui_name">Name</string>
     <string name="ui_no">No</string>
@@ -66,8 +66,6 @@
 <string name="saved_state_kept">%1$s\n\nYour saved state is kept until you choose to sign out.</string>
 <string name="block_name">Block %1$s?</string>
 <plurals name="media_items"><item quantity="one">%1$d photo or video</item><item quantity="other">%1$d photos or videos</item></plurals>
-<string name="undo_remove">Undo</string>
-<string name="removed_name">%1$s deleted</string>
 <string name="ui_state_key_missing_use_your_recovery_key">State key missing. Use your recovery key.</string>
 <string name="ui_account_state_missing_use_your_recovery_key">Account state missing. Use your recovery key.</string>
 <string name="ui_that_doesn_t_match_a_recovery_key_check_it_and_try_again">That doesn’t match a recovery key. Check it and try again.</string>
@@ -84,6 +82,7 @@
 <string name="ui_use_this_recovery_key_to_sign_in_to_yo_on_a_new_phone">Use this recovery key to sign in to Yo on a new phone.</string>
 <string name="ui_keep_it_safe_and_don_t_share_it">Keep it safe and don’t share it.</string>
 <string name="ui_yo_recovery_key_for">Yo recovery key for %1$s: %2$s</string>
+<string name="waiting_for_hub">Yo can’t reach its server right now. It goes on by itself.</string>
 <string name="hub_refused">The hub refused this request (%1$d).</string>
 <string name="account_unavailable">Can’t open your account. Sign in again with your recovery key.</string>
 <string name="generic_failure">Something went wrong. Try again.</string>
@@ -92,7 +91,7 @@
 <string name="report_spam">Spam</string>
 <string name="report_abuse">Abuse</string>
 <string name="report_other">Something Else</string>
-<string name="member_count">%1$d of 20</string>
+<string name="member_count">%1$d of %2$d</string>
 <string name="group_unknown_member">Yo User</string>
 <string name="leave_group">Leave %1$s</string>
 <string name="leave_action">Leave</string>
@@ -110,7 +109,6 @@
 <string name="video_not_prepared">Couldn’t prepare this video on this phone.</string>
 <string name="keystore_missing">Keystore key missing. Sign in with your recovery key.</string>
 <string name="vault_damaged">Damaged vault item</string>
-<string name="sign_in_first">Sign in first</string>
 <string name="photo_unavailable">Photo no longer available</string>
 <string name="icon_negative">Yo!</string>
 <string name="icon_original">Just Yo</string>
@@ -133,6 +131,7 @@
     <string name="tutorial_camera">Swipe for Pictures</string>
     <string name="group_row">Group</string>
     <string name="google_backup_needs_device_backup">Turn on Backup by Google in Android Settings (Google › Backup) first. Your account key goes to Google only inside that end-to-end encrypted backup.</string>
+    <string name="google_backup_not_yet">Not backed up yet. Yo tries again when you open it.</string>
     <string name="google_backup_needs_screen_lock">Set a screen lock in Android Settings first. Without it, Google can’t encrypt your account key end to end.</string>
     <string name="yo_is_updating">Yo is updating…</string>
     <string name="yo_notification_channel">Yos</string>
@@ -160,7 +159,12 @@
     <string name="clear_selection">Clear Selection</string>
     <string name="share_selected_media">Tap a name to send selected media</string>
     <string name="group_create_failure">The group could not be made. Try again in a moment.</string>
-    <string name="group_member_footer">You can add up to 19 friends, plus yourself.</string>
+    <string name="group_too_many">Remove %1$d to create the group.</string>
+    <string name="group_waits">More than 20 of them haven’t answered you yet. 20 get the group now, the others about one an hour.</string>
+    <plurals name="group_member_footer">
+        <item quantity="one">You can add up to %1$d friend, plus yourself.</item>
+        <item quantity="other">You can add up to %1$d friends, plus yourself.</item>
+    </plurals>
     <string name="intro_page_of">Page %1$d of %2$d</string>
     <string name="report">Report</string>
     <string name="unable_to_report">Unable to Report</string>
@@ -186,6 +190,9 @@
     <string name="yo_back_action">Yo Back</string>
     <string name="group_empty_delete">Nobody else is in %1$s any more. Delete it?</string>
     <string name="delete_group">Delete Group</string>
+    <string name="delete_action">Delete</string>
+    <string name="delete_name">Delete %1$s?</string>
+    <string name="group_alone_delete">Nobody else is in this group. It will be gone for good.</string>
     <string name="code_wants_to_yo">%1$s wants to Yo</string>
     <string name="share_your_code">Share Your Code</string>
     <string name="code_copy_link">Copy link</string>
@@ -210,9 +217,12 @@
     <string name="md_copy_code">Copy Code</string>
     <string name="md_linking">Linking…</string>
     <string name="md_getting_account">Getting your account from your other device.</string>
-    <string name="md_limit">16 Devices</string>
+    <plurals name="md_limit">
+        <item quantity="one">%1$d Device</item>
+        <item quantity="other">%1$d Devices</item>
+    </plurals>
     <string name="md_limit_message">Your account has the most devices it can have. Choose one to remove; it gets signed out.</string>
-    <string name="md_limit_remove_other">Your account has 16 devices. Remove one on your other device in Yodentity › Devices, then try again.</string>
+    <string name="md_limit_wait_or_choose">The place of a device you removed is free after 10 minutes. Try again then, or choose one to remove now; it gets signed out.</string>
     <string name="md_replace">Remove and Link</string>
     <string name="md_expired">The code expired. Make a new one.</string>
     <string name="md_try_again">Try Again</string>
