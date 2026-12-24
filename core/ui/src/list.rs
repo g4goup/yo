@@ -928,7 +928,7 @@ mod tests {
                 let kind = if n.is_multiple_of(50) { Kind::Photo } else { Kind::Yo };
                 [
                     Input::SenderNamed { user: user.clone(), name: format!("NAME{}", n % 14) },
-                    Input::Received { id, kind, token: n.to_string(), sender: Some(user) },
+                    Input::Received { id, kind, token: n.to_string(), sender: Some(user), text: None },
                 ]
             })
         };
